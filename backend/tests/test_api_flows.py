@@ -263,13 +263,29 @@ def test_missing_api_keys_return_honest_403(
     )
     assert bad_url.status_code == 422
 
-    missing_yt = client.post(
-        "/api/v1/courses/preview",
-        json={"source_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
-        headers=hdr,
-    )
-    assert missing_yt.status_code == 403
-    assert missing_yt.json()["error"]["code"] == "byok_youtube_required"
+    from app.services.transcripts.extraction.models import VideoMetadataLite
+
+    with patch(
+        "app.services.transcripts.extraction.strategies.OEmbedClient.fetch_metadata",
+        new=AsyncMock(
+            return_value=(
+                VideoMetadataLite(
+                    video_id="dQw4w9WgXcQ",
+                    title="Public Preview",
+                    author="Test Channel",
+                    thumbnail_url="https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+                ),
+                200,
+            )
+        ),
+    ):
+        public_preview = client.post(
+            "/api/v1/courses/preview",
+            json={"source_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
+            headers=hdr,
+        )
+    assert public_preview.status_code == 200
+    assert public_preview.json()["title"] == "Public Preview"
 
 
 def test_full_course_worker_schedule_progress_quiz_notes_analytics_flow(

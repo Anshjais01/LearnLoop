@@ -15,7 +15,7 @@ export function BYOKOnboardingBanner({
   compact = false,
   onSkipBackup,
 }: BYOKOnboardingBannerProps) {
-  // When required keys (YouTube + Primary AI) are ready, optionally offer backup key setup.
+  // When required primary AI key is ready, optionally offer backup key setup.
   if (status.setup_complete) {
     if (compact || status.backup_validated || !onSkipBackup) return null;
 
@@ -43,8 +43,8 @@ export function BYOKOnboardingBanner({
               </div>
               <p className="text-[13px] text-text-secondary leading-relaxed">
                 {status.backup_configured
-                  ? 'Your YouTube and primary AI keys are ready. Validate your backup AI key for automatic fallback on transient errors, or skip for now and keep learning.'
-                  : 'Your YouTube and primary AI keys are ready. You can add a backup AI key for automatic fallback if your primary provider is busy, or skip for now.'}
+                  ? 'Your primary AI key is ready. Validate your backup AI key for automatic fallback on transient errors, or skip for now and keep learning.'
+                  : 'Your primary AI key is ready. You can add a backup AI key for automatic fallback if your primary provider is busy, or skip for now.'}
               </p>
             </div>
           </div>
@@ -92,8 +92,8 @@ export function BYOKOnboardingBanner({
             </h2>
             <p className="text-[13px] text-text-secondary leading-relaxed">
               Kramet AI uses a Bring Your Own Key (BYOK) model. Configure and validate your
-              YouTube Data API v3 and primary AI keys before creating new YouTube courses. A
-              backup AI key is optional. Existing courses remain accessible.
+              primary AI provider key before creating new YouTube courses. A YouTube Data API v3
+              key and backup AI key are optional. Existing courses remain accessible.
             </p>
             {!compact && status.missing_steps.length > 0 && (
               <ul className="mt-2 space-y-1 text-[12px] text-text">

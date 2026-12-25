@@ -69,6 +69,7 @@ EXPECTED_TABLES = {
     "videos",
     "course_videos",
     "transcripts",
+    "youtube_transcript_cache",
     "topics",
     "subtopics",
     "lessons",

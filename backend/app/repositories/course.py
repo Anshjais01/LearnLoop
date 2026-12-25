@@ -5,8 +5,15 @@ from uuid import UUID
 from sqlalchemy import desc
 
 from app.models.course import Course, CourseVideo, Playlist, Transcript, Video
-from app.models.enums import CourseStatus
+from app.models.enums import CourseStatus, TranscriptSource
 from app.repositories.base import UserScopedRepository
+
+_USER_SUPPLIED_TRANSCRIPT_SOURCES = (
+    TranscriptSource.UPLOAD_SRT,
+    TranscriptSource.UPLOAD_VTT,
+    TranscriptSource.UPLOAD_TEXT,
+    TranscriptSource.MANUAL_PASTE,
+)
 
 
 class PlaylistRepository(UserScopedRepository[Playlist]):
@@ -80,3 +87,19 @@ class TranscriptRepository(UserScopedRepository[Transcript]):
             .limit(1)
         )
         return self.db.scalar(stmt)
+
+    def get_preferred_for_video(self, user_id: UUID, video_id: UUID) -> Transcript | None:
+        """Strictly prefer user-uploaded/pasted transcripts over unofficial extracted rows."""
+        user_stmt = (
+            self._base_select(user_id)
+            .where(
+                Transcript.video_id == video_id,
+                Transcript.source.in_(_USER_SUPPLIED_TRANSCRIPT_SOURCES),
+            )
+            .order_by(desc(Transcript.created_at))
+            .limit(1)
+        )
+        user_row = self.db.scalar(user_stmt)
+        if user_row is not None:
+            return user_row
+        return self.get_latest_for_video(user_id, video_id)

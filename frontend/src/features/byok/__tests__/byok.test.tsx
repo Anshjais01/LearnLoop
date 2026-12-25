@@ -236,7 +236,9 @@ describe('BYOK API Providers UI', () => {
     );
     expect(screen.getByText('Connect your API keys to generate courses')).toBeInTheDocument();
     expect(screen.getByText('Configure your primary AI provider key')).toBeInTheDocument();
-    expect(screen.getByText(/backup AI key is optional/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/YouTube Data API v3 key and backup AI key are optional/i),
+    ).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /configure api keys/i })).toHaveAttribute(
       'href',
       '/settings/api-providers',
@@ -268,6 +270,33 @@ describe('BYOK API Providers UI', () => {
     );
     fireEvent.click(screen.getByRole('button', { name: /skip for now/i }));
     expect(onSkipBackup).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not block setup or list YouTube as missing when primary AI is validated without YouTube or backup keys', () => {
+    const readyPrimaryOnly: BYOKSetupStatusDTO = {
+      ...STATUS_INCOMPLETE,
+      setup_complete: true,
+      primary_configured: true,
+      primary_validated: true,
+      primary_provider: 'gemini',
+      primary_model: 'gemini-2.5-flash',
+      youtube_configured: false,
+      youtube_validated: false,
+      youtube_status: null,
+      backup_configured: false,
+      backup_validated: false,
+      backup_provider: null,
+      backup_model: null,
+      missing_steps: [],
+    };
+    const { container } = render(
+      <MemoryRouter>
+        <BYOKOnboardingBanner status={readyPrimaryOnly} />
+      </MemoryRouter>,
+    );
+    expect(container).toBeEmptyDOMElement();
+    expect(screen.queryByText(/Connect your API keys to generate courses/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Add your YouTube Data API v3 key/i)).not.toBeInTheDocument();
   });
 
   it('displays lifecycle metadata dates, 90-day reminder, mark rotated, and dismiss actions', () => {

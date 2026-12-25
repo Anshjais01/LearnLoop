@@ -1,0 +1,15 @@
+{
+  "name": "kramet-transcript-extractor",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "youtubei.js": "18.3.0",
+    "youtube-transcript": "1.3.1"
+  }
+}

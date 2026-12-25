@@ -21,6 +21,7 @@ from app.models.course import Course, CourseVideo, Playlist, Transcript, Video
 from app.models.curriculum import Subtopic, Topic
 from app.models.enums import CourseSourceType, CourseStatus, JobStage, JobStatus, TranscriptSource
 from app.models.schedule import ProcessingJob
+from app.providers.youtube import YouTubeProvider
 from app.repositories.course import (
     CourseRepository,
     CourseVideoRepository,
@@ -41,9 +42,19 @@ from app.schemas.course import (
 from app.schemas.curriculum import LessonRead, SubtopicRead, TopicRead
 from app.schemas.schedule import ProcessingJobRead
 from app.services.byok.service import BYOKService
+from app.services.transcripts.extraction.errors import ExtractionError
+from app.services.transcripts.extraction.node_runner import NodeExtractorRunner
+from app.services.transcripts.extraction.strategies import OEmbedClient
 from app.services.transcripts.parsers import detect_and_parse, parse_transcript
 from app.services.transcripts.provider import TranscriptData, TranscriptParseError
-from app.services.youtube.client import YouTubeError
+from app.services.youtube.client import (
+    PlaylistItemMetadata,
+    PlaylistMetadata,
+    PlaylistNotFoundError,
+    VideoMetadata,
+    YouTubeAPIError,
+    YouTubeError,
+)
 from app.services.youtube.url_parser import (
     InvalidYouTubeURLError,
     ParsedYouTubeURL,
@@ -192,6 +203,78 @@ def _store_transcript(
     return existing, job
 
 
+async def _fetch_public_video_metadata(video_id: str) -> VideoMetadata:
+    """Fetch lightweight public video metadata via oEmbed without a YouTube Data API key."""
+    oembed_meta, _ = await OEmbedClient().fetch_metadata(video_id)
+    return VideoMetadata(
+        video_id=video_id,
+        title=(oembed_meta.title if oembed_meta and oembed_meta.title else video_id),
+        description="",
+        channel_title=(oembed_meta.author if oembed_meta and oembed_meta.author else ""),
+        duration_seconds=0,
+        thumbnail_url=(
+            oembed_meta.thumbnail_url
+            if oembed_meta and oembed_meta.thumbnail_url
+            else f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+        ),
+        published_at=None,
+        chapters=[],
+    )
+
+
+async def _fetch_public_playlist_metadata(
+    playlist_id: str,
+    settings: Settings,
+) -> PlaylistMetadata:
+    """Fetch public playlist metadata and items via youtubei.js without a YouTube API key."""
+    runner = NodeExtractorRunner(
+        node_binary=settings.node_binary,
+        extractor_dir=settings.transcript_extractor_dir,
+        timeout_seconds=settings.transcript_extractor_timeout_seconds,
+    )
+    try:
+        data = await runner.run_playlist(playlist_id=playlist_id)
+    except ExtractionError as exc:
+        if exc.code in ("video_unavailable", "playlist_empty"):
+            raise PlaylistNotFoundError(exc.message) from exc
+        raise YouTubeAPIError(exc.message) from exc
+
+    return PlaylistMetadata(
+        playlist_id=str(data.get("playlist_id") or playlist_id),
+        title=str(data.get("title") or playlist_id),
+        description=str(data.get("description") or ""),
+        channel_title=str(data.get("channel_title") or ""),
+        published_at=None,
+        items=[
+            PlaylistItemMetadata(
+                video_id=str(item["video_id"]),
+                title=str(item.get("title") or item["video_id"]),
+                position=int(item.get("position", idx)),
+                thumbnail_url=item.get("thumbnail_url"),
+            )
+            for idx, item in enumerate(data.get("items") or [])
+        ],
+    )
+
+
+async def _resolve_video_metadata(
+    client: YouTubeProvider | None, video_id: str
+) -> VideoMetadata:
+    if client is not None:
+        return await client.get_video(video_id)
+    return await _fetch_public_video_metadata(video_id)
+
+
+async def _resolve_playlist_metadata(
+    client: YouTubeProvider | None,
+    playlist_id: str,
+    settings: Settings,
+) -> PlaylistMetadata:
+    if client is not None:
+        return await client.get_playlist(playlist_id)
+    return await _fetch_public_playlist_metadata(playlist_id, settings)
+
+
 @router.post("/preview")
 async def preview_course(
     payload: CoursePreviewRequest,
@@ -199,14 +282,14 @@ async def preview_course(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
-    """Validate YouTube URL, check duplicates, and fetch metadata via the user's YouTube key."""
+    """Validate YouTube URL, check duplicates, and fetch metadata (API key optional)."""
     parsed = _parse_url_or_422(payload.source_url)
     existing = _find_existing_course(db, user.id, parsed.canonical_url)
-    client = BYOKService(db, settings=settings).resolve_youtube_provider(user.id)
+    client = BYOKService(db, settings=settings).resolve_optional_youtube_provider(user.id)
     duplicate_course_id = str(existing.id) if existing else None
     try:
         if parsed.kind == "video" and parsed.video_id:
-            meta = await client.get_video(parsed.video_id)
+            meta = await _resolve_video_metadata(client, parsed.video_id)
             db.commit()
             return {
                 "kind": "video",
@@ -222,7 +305,7 @@ async def preview_course(
                 "duplicate_course_id": duplicate_course_id,
             }
         if parsed.playlist_id:
-            p_meta = await client.get_playlist(parsed.playlist_id)
+            p_meta = await _resolve_playlist_metadata(client, parsed.playlist_id, settings)
             db.commit()
             return {
                 "kind": "playlist",
@@ -296,7 +379,7 @@ async def create_course(
     byok_service = BYOKService(db, settings=settings)
     if settings.byok_enforce_setup:
         byok_service.require_setup_complete(user.id)
-    client = byok_service.resolve_youtube_provider(user.id)
+    client = byok_service.resolve_optional_youtube_provider(user.id)
     playlist_row: Playlist | None = None
     video_rows: list[Video] = []
     total_duration = 0
@@ -310,7 +393,7 @@ async def create_course(
 
     try:
         if parsed.kind == "video" and parsed.video_id:
-            meta = await client.get_video(parsed.video_id)
+            meta = await _resolve_video_metadata(client, parsed.video_id)
             if meta.duration_seconds > 0 and effective_start >= meta.duration_seconds:
                 db.commit()
                 raise ValidationError(
@@ -355,7 +438,7 @@ async def create_course(
                 )
             video_rows.append(video)
         elif parsed.playlist_id:
-            p_meta = await client.get_playlist(parsed.playlist_id)
+            p_meta = await _resolve_playlist_metadata(client, parsed.playlist_id, settings)
             title = title or p_meta.title or parsed.playlist_id
             description = p_meta.description or None
             channel_title = p_meta.channel_title or None
@@ -450,7 +533,7 @@ async def create_course(
             effective_start,
             len(video_rows),
         )
-        if run_worker:
+        if run_worker and settings.inline_job_execution:
             background_tasks.add_task(run_job, job_row.id)
     return {
         "course": CourseRead.model_validate(course).model_dump(mode="json"),
@@ -570,6 +653,7 @@ def paste_transcript(
     run_worker: bool = Query(default=False),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     if len(payload.content.encode("utf-8")) > MAX_TRANSCRIPT_UPLOAD_BYTES:
         raise PayloadTooLargeError(
@@ -592,7 +676,7 @@ def paste_transcript(
 
     transcript_row, job = _store_transcript(db, user.id, course, video, parsed, is_upload=False)
     db.commit()
-    if run_worker:
+    if run_worker and settings.inline_job_execution:
         background_tasks.add_task(run_job, job.id)
     return {
         "transcript": TranscriptRead.model_validate(transcript_row).model_dump(mode="json"),
@@ -609,6 +693,7 @@ async def upload_transcript_file(
     run_worker: bool = Query(default=False),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     course = CourseRepository(db).get_or_raise(user.id, course_id)
     cv_links = CourseVideoRepository(db).list_for_course(user.id, course.id)
@@ -635,7 +720,7 @@ async def upload_transcript_file(
 
     transcript_row, job = _store_transcript(db, user.id, course, video, parsed, is_upload=True)
     db.commit()
-    if run_worker:
+    if run_worker and settings.inline_job_execution:
         background_tasks.add_task(run_job, job.id)
     return {
         "transcript": TranscriptRead.model_validate(transcript_row).model_dump(mode="json"),

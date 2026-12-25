@@ -264,7 +264,7 @@ export function ApiProvidersPage() {
 
   const fallbackEnabled = config?.fallback_enabled ?? true;
   const checklist = [
-    { label: 'YouTube Data API v3', done: Boolean(status?.youtube_validated) },
+    { label: 'YouTube Data API v3 · Optional', done: Boolean(status?.youtube_validated) },
     {
       label: `Primary AI (${status?.primary_provider ?? primaryProvider})`,
       done: Boolean(status?.primary_validated),
@@ -346,8 +346,8 @@ export function ApiProvidersPage() {
           <div className="space-y-5">
             <BYOKKeySection
               title="A. YouTube Data API v3"
-              subtitle="Required to fetch video and playlist metadata, durations, and chapters. Note: YouTube Data API v3 does not grant access to third-party transcripts."
-              badge="Required"
+              subtitle="Optional: enriches video and playlist metadata (exact durations, descriptions, chapters). Public videos and playlists work without it using transcript-first extraction."
+              badge="Optional"
               providers={youtubeProviders}
               selectedProvider="youtube"
               credential={ytCredential}

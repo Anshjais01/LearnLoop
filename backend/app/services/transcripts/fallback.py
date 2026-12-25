@@ -177,29 +177,36 @@ async def attempt_video_content_fallback(
     audio_transcriber: AudioTranscriber | None = None,
     gemini_api_key: str | None = None,
     gemini_model: str | None = None,
+    skip_transcript_tier: bool = False,
 ) -> tuple[TranscriptData, str]:
     """Try transcript extraction then audio transcription; never fabricate video content."""
     reasons: list[str] = [f"Gemini video ({primary_error_code}): {primary_error_message}"]
 
-    # Tier 2: YouTube transcript extraction.
-    tx_provider = transcript_provider or UnofficialTranscriptProvider(enabled=unofficial_enabled)
-    try:
-        logger.info("Fallback tier 2 (transcript) starting for video %s", video_id)
-        tx = await tx_provider.fetch(video_id)
-        sliced = slice_transcript_from_start(tx, start_time_seconds)
-        logger.info(
-            "Fallback tier 2 (transcript) succeeded for video %s (%d segments, timestamps=%s)",
-            video_id,
-            len(sliced.segments),
-            sliced.has_timestamps,
+    # Tier 2: YouTube transcript extraction (skipped if transcript-first already tried).
+    if skip_transcript_tier:
+        logger.info("Skipping fallback tier 2 (transcript) for %s; already attempted.", video_id)
+        reasons.append("Transcript fallback: already attempted in transcript-first stage.")
+    else:
+        tx_provider = transcript_provider or UnofficialTranscriptProvider(
+            enabled=unofficial_enabled
         )
-        return sliced, "transcript_fallback"
-    except TranscriptError as exc:
-        logger.warning("Fallback tier 2 (transcript) failed for %s: %s", video_id, exc.message)
-        reasons.append(f"Transcript fallback: {exc.message}")
-    except Exception as exc:
-        logger.warning("Fallback tier 2 (transcript) errored for %s: %s", video_id, exc)
-        reasons.append(f"Transcript fallback: {exc}")
+        try:
+            logger.info("Fallback tier 2 (transcript) starting for video %s", video_id)
+            tx = await tx_provider.fetch(video_id)
+            sliced = slice_transcript_from_start(tx, start_time_seconds)
+            logger.info(
+                "Fallback tier 2 (transcript) succeeded for video %s (%d segments, timestamps=%s)",
+                video_id,
+                len(sliced.segments),
+                sliced.has_timestamps,
+            )
+            return sliced, "transcript_fallback"
+        except TranscriptError as exc:
+            logger.warning("Fallback tier 2 (transcript) failed for %s: %s", video_id, exc.message)
+            reasons.append(f"Transcript fallback: {exc.message}")
+        except Exception as exc:
+            logger.warning("Fallback tier 2 (transcript) errored for %s: %s", video_id, exc)
+            reasons.append(f"Transcript fallback: {exc}")
 
     # Tier 3: Audio extraction + transcription.
     audio_fb = audio_transcriber or DefaultAudioTranscriptionFallback(

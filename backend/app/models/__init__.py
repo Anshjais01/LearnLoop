@@ -49,6 +49,7 @@ from app.models.schedule import (
     ScheduleDayItem,
     StudySchedule,
 )
+from app.models.transcript_cache import YouTubeTranscriptCache
 
 __all__ = [
     "AIUsageLog",
@@ -101,4 +102,5 @@ __all__ = [
     "Video",
     "VideoWatchProgress",
     "WatchInterval",
+    "YouTubeTranscriptCache",
 ]

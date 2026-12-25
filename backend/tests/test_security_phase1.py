@@ -511,14 +511,14 @@ async def test_resolve_llm_provider_threads_enforce_ssrf_to_primary_and_backup(
             uid,
             provider="openai_compatible",
             credential_type=CredentialType.LLM,
-            api_key="sk-primary-test-key-123456",
+            api_key="test-primary-placeholder",
             base_url="https://primary.public.example/v1",
         )
         backup = svc.upsert_credential(
             uid,
             provider="openai",
             credential_type=CredentialType.LLM,
-            api_key="sk-backup-test-key-123456",
+            api_key="test-backup-placeholder",
             base_url="https://backup.public.example/v1",
         )
         svc.update_ai_config(

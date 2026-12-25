@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from sse_starlette.sse import EventSourceResponse
 
 from app.api.deps import get_current_user
+from app.core.config import Settings, get_settings
 from app.core.db import get_db, get_sessionmaker
 from app.core.errors import ConflictError
 from app.models.auth import User
@@ -156,6 +157,7 @@ def retry_job(
     run_worker: bool = Query(default=True),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
     job = ProcessingJobRepository(db).get_or_raise(user.id, job_id)
     if job.status not in (JobStatus.FAILED, JobStatus.PAUSED, JobStatus.CANCELLED):
@@ -167,8 +169,11 @@ def retry_job(
     job.error_code = None
     job.error_detail = None
     job.message = "Queued for retry."
+    cp = dict(job.checkpoint_data or {})
+    cp["transcript_force_refresh"] = True
+    job.checkpoint_data = cp
     db.commit()
     db.refresh(job)
-    if run_worker:
+    if run_worker and settings.inline_job_execution:
         background_tasks.add_task(run_job, job.id)
     return serialize_job_with_checkpoint(job)

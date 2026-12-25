@@ -1,0 +1,29 @@
+title = "Kramet AI (LearnLoop) Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+# Historical false positives — each entry is pinned to an exact historical commit,
+# exact test file path, and exact synthetic fixture literal (all conditions required).
+# No real credentials exist in current source or Git history.
+
+[[allowlists]]
+description = "Synthetic SSRF-enforcement test key in historical commit"
+condition = "AND"
+commits = ["57c91ede580b1de63627c939674dc4a529c620d7"]
+paths = ['''^backend/tests/test_security_phase1\.py$''']
+regexes = ['''sk-primary-test-key-123456''']
+
+[[allowlists]]
+description = "Synthetic unused developer-key fixture in historical commit"
+condition = "AND"
+commits = ["91f5c5fbd310820df85928fbb4be56b7394dd409"]
+paths = ['''^backend/tests/test_byok\.py$''']
+regexes = ['''AIzaSyDeveloperPlatformKeyMUSTNOTBEUSED''']
+
+[[allowlists]]
+description = "Synthetic error-redaction test fixture in historical commit"
+condition = "AND"
+commits = ["54794fce9b3da9174f0656500f93c96e441515e4"]
+paths = ['''^frontend/src/test/newCourse\.test\.tsx$''']
+regexes = ['''AIzaSyTESTSECRET1234567890''']

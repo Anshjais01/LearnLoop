@@ -48,6 +48,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     cfg: Settings = getattr(app.state, "settings", None) or get_settings()
     if cfg.is_restricted_env:
         validate_master_key_on_startup(cfg)
+        if cfg.inline_job_execution:
+            logger.warning(
+                "INLINE_JOB_EXECUTION=true in %s environment. Set INLINE_JOB_EXECUTION=false "
+                "when running a dedicated worker container to prevent API replicas from "
+                "executing long-running jobs or spawning Node extractors.",
+                cfg.environment,
+            )
     configure_session_local()
     yield
 

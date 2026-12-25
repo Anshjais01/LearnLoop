@@ -71,6 +71,17 @@ class Settings(BaseSettings):
     byok_rotation_reminder_days: int = Field(default=90, ge=1, le=3650)
 
     enable_unofficial_transcripts: bool = False
+    inline_job_execution: bool = True
+    node_binary: str = "node"
+    transcript_extractor_dir: str | None = None
+    transcript_extractor_timeout_seconds: float = Field(default=45.0, ge=5.0, le=300.0)
+    transcript_min_words: int = Field(default=30, ge=1, le=5000)
+    transcript_max_duplicate_ratio: float = Field(default=0.5, ge=0.0, le=1.0)
+    transcript_min_valid_timestamp_ratio: float = Field(default=0.9, ge=0.0, le=1.0)
+    transcript_partial_coverage: float = Field(default=0.5, ge=0.0, le=1.0)
+    transcript_max_gap_seconds: float = Field(default=300.0, ge=10.0, le=7200.0)
+    transcript_min_wpm: float = Field(default=20.0, ge=0.0, le=500.0)
+    transcript_partial_policy: Literal["prefer_video", "accept"] = "prefer_video"
 
     rate_limit_default: str = "120/minute"
     rate_limit_auth: str = "10/minute"

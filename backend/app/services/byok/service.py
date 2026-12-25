@@ -547,18 +547,14 @@ class BYOKService:
         )
 
         missing: list[str] = []
-        if not yt_configured:
-            missing.append("Add your YouTube Data API v3 key")
-        elif not yt_validated:
-            missing.append("Validate your YouTube Data API v3 key")
-
         if not primary_configured:
             missing.append("Configure your primary AI provider key")
         elif not primary_validated:
             missing.append("Validate your primary AI provider key")
 
-        # Backup AI provider is optional; course generation works with primary alone.
-        setup_complete = yt_validated and primary_validated
+        # YouTube Data API v3 and backup AI provider are optional;
+        # public videos and playlists use transcript-first extraction + oEmbed/youtubei.
+        setup_complete = primary_validated
         return BYOKSetupStatus(
             setup_complete=setup_complete,
             encryption_configured=encryption_ok,
@@ -589,6 +585,18 @@ class BYOKService:
                 details={"missing_steps": status.missing_steps},
             )
         return status
+
+    def resolve_optional_youtube_provider(
+        self,
+        user_id: UUID,
+        *,
+        session_factory: sessionmaker[Session] | None = None,
+    ) -> YouTubeProvider | None:
+        """Return user's YouTubeProvider if configured and active, else None."""
+        yt = self.creds.get_active_youtube(user_id)
+        if yt is None:
+            return None
+        return self.resolve_youtube_provider(user_id, session_factory=session_factory)
 
     def resolve_youtube_provider(
         self,

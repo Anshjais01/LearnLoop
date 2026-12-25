@@ -178,7 +178,7 @@ Kramet Learn is built to respect YouTube's Terms of Service:
 
 - **Playback:** Uses the official YouTube IFrame Player API embed. Kramet Learn never downloads, caches, or redistributes video/audio streams.
 - **Metadata:** Uses the official YouTube Data API v3 (`YOUTUBE_API_KEY`). Private, deleted, region-blocked, live, and age-restricted videos return distinct, recoverable error messages.
-- **Transcripts:** Unofficial transcript scraping is **disabled by default** (`ENABLE_UNOFFICIAL_TRANSCRIPTS=false`). Attempting to call the unofficial adapter raises a clear `ClearDisabledError` documenting ToS restrictions.
+- **Transcripts:** Unofficial multi-strategy transcript extraction (`youtubei.js` → `youtube-transcript` → Python `youtube-transcript-api`, with oEmbed metadata fallback and Gemini direct-video fallback) is **disabled by default** (`ENABLE_UNOFFICIAL_TRANSCRIPTS=false`). See [docs/TRANSCRIPT_EXTRACTION.md](docs/TRANSCRIPT_EXTRACTION.md) for setup, Node.js requirements, Azure deployment, and limitations.
 - **User-supplied transcripts:** When captions are unavailable, users can upload **SRT** or **VTT** files or paste **plain text**. When plain text has no timestamps, Kramet Learn sets `has_timestamps=False` explicitly and never fabricates seek positions.
 
 ---

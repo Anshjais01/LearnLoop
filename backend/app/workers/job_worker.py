@@ -35,6 +35,7 @@ from app.services.pipeline.types import PipelineCheckpoint, PipelineResult
 from app.services.transcripts.fallback import slice_transcript_from_start
 from app.services.transcripts.provider import TranscriptData, TranscriptSegment
 from app.services.youtube.client import YouTubeError
+from app.workers import video_mode as _video_mode
 from app.workers.video_mode import (
     build_video_chapters,
     persist_course_results,
@@ -233,9 +234,12 @@ async def run_job(
 
         ordered_video_ids = [cv.video_id for cv in cv_links]
         first_video = VideoRepository(db).get_by_id(job.user_id, ordered_video_ids[0])
+        is_single_video = len(ordered_video_ids) == 1
         transcript_row = (
-            TranscriptRepository(db).get_latest_for_video(job.user_id, first_video.id)
-            if first_video is not None
+            TranscriptRepository(db).get_preferred_for_video(
+                user_id=job.user_id, video_id=first_video.id
+            )
+            if (is_single_video and first_video is not None)
             else None
         )
         initial_cp: dict[str, object] = dict(job.checkpoint_data or {})
@@ -316,14 +320,18 @@ async def run_job(
             start_time_seconds,
         )
         try:
+            transcript_extractor = _video_mode.build_default_transcript_extractor(
+                factory, get_settings()
+            )
             if llm_factory is not None:
-                video_llm_raw = llm_factory()
-                if not hasattr(video_llm_raw, "generate_structured_from_video"):
+                video_llm = llm_factory()
+                if transcript_extractor is None and not hasattr(
+                    video_llm, "generate_structured_from_video"
+                ):
                     raise LLMError(
                         "Configured LLM provider does not support native YouTube video analysis. "
                         "Select Google Gemini in Settings -> API Providers, or upload a transcript."
                     )
-                video_llm = video_llm_raw
                 yt_provider: YouTubeProvider | None = None
                 user_gemini_key: str | None = None
             else:
@@ -340,8 +348,9 @@ async def run_job(
                 daily_target_minutes=daily_target,
                 study_weekdays=study_weekdays,
                 start_time_seconds=start_time_seconds,
-                llm=video_llm,
+                llm=video_llm,  # type: ignore[arg-type]
                 inter_video_delay_seconds=inter_video_delay_seconds,
+                transcript_extractor=transcript_extractor,
                 youtube_client=yt_provider,
                 user_gemini_api_key=user_gemini_key,
             )

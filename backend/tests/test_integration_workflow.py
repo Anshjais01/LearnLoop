@@ -315,14 +315,28 @@ def test_full_end_to_end_learning_workflow(
     csrf = client.cookies.get(settings.csrf_cookie_name)
     assert csrf
 
-    # 3. Strict BYOK 403 when user has no YouTube key configured
-    preview = client.post(
-        "/api/v1/courses/preview",
-        json={"source_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
-        headers=hdr,
-    )
-    assert preview.status_code == 403
-    assert preview.json()["error"]["code"] == "byok_youtube_required"
+    # 3. Preview works without YouTube key via oEmbed, while course creation enforces AI BYOK
+    from app.services.transcripts.extraction.models import VideoMetadataLite
+
+    with patch(
+        "app.services.transcripts.extraction.strategies.OEmbedClient.fetch_metadata",
+        new=AsyncMock(
+            return_value=(
+                VideoMetadataLite(
+                    video_id="dQw4w9WgXcQ",
+                    title="Public Preview",
+                    author="Test Channel",
+                ),
+                200,
+            )
+        ),
+    ):
+        preview = client.post(
+            "/api/v1/courses/preview",
+            json={"source_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
+            headers=hdr,
+        )
+    assert preview.status_code == 200
 
     # Seed valid user BYOK credentials for course creation and job execution
     gemini_id, _groq_id = _seed_valid_byok(factory, settings, user_id)

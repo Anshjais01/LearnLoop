@@ -57,7 +57,7 @@ const FRIENDLY_MESSAGES = {
   persist_error:
     'Analysis finished, but saving the generated course failed. Click Retry to recover.',
   byok_setup_incomplete:
-    'Complete your BYOK setup in Settings → API Providers (YouTube, primary AI, and backup AI keys) before generating YouTube courses.',
+    'Complete your BYOK setup in Settings → API Providers (primary AI key) before generating YouTube courses.',
   byok_youtube_required:
     'Add and validate your YouTube Data API v3 key in Settings → API Providers before importing videos.',
   byok_llm_required:

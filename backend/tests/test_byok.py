@@ -7,7 +7,7 @@ import logging
 from collections.abc import AsyncIterator, Generator
 from pathlib import Path
 from typing import TypeVar
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 import app.models  # noqa: F401
@@ -70,7 +70,7 @@ FAKE_YT_KEY = "AIzaSyFakeYouTubeKeyValue1234567890"
 FAKE_GEMINI_KEY = "AIzaSyFakeGeminiKeyValue0987654321"
 FAKE_GROQ_KEY = "gsk_FakeGroqSecretKeyValue1122334455"
 FAKE_OPENAI_KEY = "sk-FakeOpenAISecretKeyValue6677889900"
-FAKE_DEVELOPER_KEY = "AIzaSyDeveloperPlatformKeyMUSTNOTBEUSED"
+FAKE_DEVELOPER_KEY = "fake-developer-platform-key-not-used"
 
 
 class _StubBYOKLLM(BaseBYOKLLMProvider):
@@ -412,14 +412,30 @@ def test_byok_endpoints_auth_isolation_and_no_key_leakage(
         db.commit()
     assert len(client.get("/api/v1/courses", headers=hdr_a).json()) == 1
 
-    # Developer platform env keys are NOT used when Alice has no YouTube/complete BYOK keys
-    preview = client.post(
-        "/api/v1/courses/preview",
-        json={"source_url": "https://www.youtube.com/watch?v=aircAruvnKk"},
-        headers=hdr_a,
-    )
-    assert preview.status_code == 403
-    assert preview.json()["error"]["code"] == "byok_youtube_required"
+    # Preview works via oEmbed without a YouTube key, but course creation still requires
+    # the user's primary AI key (developer platform env keys are NOT used).
+    from app.services.transcripts.extraction.models import VideoMetadataLite
+
+    with patch(
+        "app.services.transcripts.extraction.strategies.OEmbedClient.fetch_metadata",
+        new=AsyncMock(
+            return_value=(
+                VideoMetadataLite(
+                    video_id="aircAruvnKk",
+                    title="Public Preview",
+                    author="3Blue1Brown",
+                ),
+                200,
+            )
+        ),
+    ):
+        preview = client.post(
+            "/api/v1/courses/preview",
+            json={"source_url": "https://www.youtube.com/watch?v=aircAruvnKk"},
+            headers=hdr_a,
+        )
+    assert preview.status_code == 200
+    assert preview.json()["title"] == "Public Preview"
 
     create = client.post(
         "/api/v1/courses",

@@ -9,9 +9,11 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
+from app.core.valkey import ValkeyCoordinator
 from app.models.course import Course, Transcript, Video
 from app.models.curriculum import Lesson, Subtopic, Topic
 from app.models.enums import (
@@ -44,12 +46,29 @@ from app.services.pipeline.video_runner import (
 )
 from app.services.scheduler.dp_scheduler import schedule_topics
 from app.services.scheduler.types import ScheduleConfig, SubtopicSpec, TopicSpec
+from app.services.transcripts.extraction import (
+    ExtractionError,
+    NodeExtractorRunner,
+    OEmbedClient,
+    PythonTranscriptApiStrategy,
+    TranscriptCacheRepository,
+    TranscriptExtractionService,
+    ValidationThresholds,
+    YoutubeiJsStrategy,
+    YoutubeTranscriptStrategy,
+)
 from app.services.transcripts.fallback import (
     FALLBACK_ELIGIBLE_CODES,
     AudioTranscriber,
     attempt_video_content_fallback,
+    slice_transcript_from_start,
 )
-from app.services.transcripts.provider import TranscriptData, TranscriptError, TranscriptProvider
+from app.services.transcripts.provider import (
+    TranscriptData,
+    TranscriptError,
+    TranscriptProvider,
+    TranscriptSegment,
+)
 from app.services.youtube.client import YouTubeError
 from app.services.youtube.url_parser import VideoChapter
 
@@ -438,6 +457,71 @@ def resolve_video_llm(llm_factory: Callable[[], LLMProvider] | None) -> VideoCap
     return GeminiLLMProvider(api_key=settings.gemini_api_key, model=settings.gemini_model)
 
 
+def _llm_supports_video(llm: object) -> bool:
+    """Detect real video capability (FallbackBYOKLLMProvider always defines the method)."""
+    return bool(getattr(llm, "supports_video_url", hasattr(llm, "generate_structured_from_video")))
+
+
+def build_default_transcript_extractor(
+    factory: sessionmaker[Session],
+    settings: Settings | None = None,
+) -> TranscriptExtractionService | None:
+    """Return configured transcript-first extractor, or None when unofficial flag is off."""
+    cfg = settings or get_settings()
+    if not cfg.enable_unofficial_transcripts:
+        return None
+    runner = NodeExtractorRunner(
+        node_binary=cfg.node_binary,
+        extractor_dir=cfg.transcript_extractor_dir,
+        timeout_seconds=cfg.transcript_extractor_timeout_seconds,
+    )
+    thresholds = ValidationThresholds(
+        min_words=cfg.transcript_min_words,
+        max_duplicate_ratio=cfg.transcript_max_duplicate_ratio,
+        min_valid_timestamp_ratio=cfg.transcript_min_valid_timestamp_ratio,
+        partial_coverage=cfg.transcript_partial_coverage,
+        max_gap_seconds=cfg.transcript_max_gap_seconds,
+        min_wpm=cfg.transcript_min_wpm,
+    )
+    return TranscriptExtractionService(
+        strategies=[
+            YoutubeiJsStrategy(runner),
+            YoutubeTranscriptStrategy(runner),
+            PythonTranscriptApiStrategy(),
+        ],
+        cache_repo=TranscriptCacheRepository(factory),
+        oembed_client=OEmbedClient(),
+        coordinator=ValkeyCoordinator(cfg.redis_url),
+        thresholds=thresholds,
+    )
+
+
+def _transcript_row_to_data(row: Transcript) -> TranscriptData:
+    segments = [
+        TranscriptSegment(
+            index=idx,
+            text=str(seg.get("text", "")),
+            start_seconds=float(str(seg["start_seconds"]))
+            if seg.get("start_seconds") is not None
+            else None,
+            end_seconds=float(str(seg["end_seconds"]))
+            if seg.get("end_seconds") is not None
+            else None,
+        )
+        for idx, seg in enumerate(row.segments or [])
+    ]
+    last_end = max((s.end_seconds for s in segments if s.end_seconds is not None), default=None)
+    return TranscriptData(
+        segments=segments,
+        full_text=row.raw_text,
+        has_timestamps=row.has_timestamps,
+        language=row.language,
+        source=row.source.value,
+        transcript_hash=row.content_hash,
+        duration_seconds=last_end,
+    )
+
+
 def _persist_fallback_transcript(
     factory: sessionmaker[Session],
     *,
@@ -471,7 +555,87 @@ def _persist_fallback_transcript(
                 word_count=len(transcript.full_text.split()),
             )
         )
-        tx_db.commit()
+        try:
+            tx_db.commit()
+        except IntegrityError:
+            tx_db.rollback()
+            logger.info(
+                "Concurrent transcript insert ignored (video=%s, user=%s).",
+                video_id,
+                user_id,
+            )
+
+
+async def _run_transcript_pipeline(
+    *,
+    llm: object,
+    v_input: VideoAnalysisInput,
+    transcript: TranscriptData,
+    analysis_mode: str,
+    persist_state: Callable[[str, int, str], None],
+    base_pct: int,
+    span_pct: int,
+) -> PipelineResult:
+    def _on_tx_stage(
+        tx_cp: PipelineCheckpoint,
+        *,
+        _base: int = base_pct,
+        _span: int = span_pct,
+        _title: str = v_input.title,
+        _mode: str = analysis_mode,
+    ) -> None:
+        persist_state(
+            tx_cp.current_stage,
+            _base + int(0.5 * _span),
+            f"Analyzing '{_title}' via {_mode.replace('_', ' ')}: "
+            f"{tx_cp.current_stage.replace('_', ' ')}",
+        )
+
+    relevant_chapters = (
+        [
+            ch
+            for ch in v_input.chapters
+            if ch.start_seconds >= v_input.start_time_seconds - 60
+        ]
+        if v_input.start_time_seconds > 0
+        else v_input.chapters
+    )
+    tx_runner = PipelineRunner(llm, on_stage_complete=_on_tx_stage)  # type: ignore[arg-type]
+    tx_res = await tx_runner.run(
+        video_id=v_input.video_id,
+        title=v_input.title,
+        transcript=transcript,
+        video_duration_seconds=(
+            float(v_input.duration_seconds) if v_input.duration_seconds > 0 else None
+        ),
+        chapters=relevant_chapters or None,
+    )
+    return tx_res.model_copy(update={"analysis_mode": analysis_mode})
+
+
+def _validate_start_time(video_start: int, duration_seconds: int | None) -> None:
+    """Reject negative start_time_seconds; enforce upper bound only when duration is known."""
+    if video_start < 0:
+        err = LLMError("Selected starting point cannot be negative.")
+        err.code = "invalid_start_time"
+        err.http_status = 422
+        raise err
+    if duration_seconds is not None and duration_seconds > 0 and video_start >= duration_seconds:
+        err = LLMError(
+            f"Selected starting point ({video_start}s) must be shorter than "
+            f"video duration ({duration_seconds}s)."
+        )
+        err.code = "invalid_start_time"
+        err.http_status = 422
+        raise err
+
+
+def _resolve_overall_analysis_mode(modes: set[str]) -> str:
+    if not modes:
+        return "gemini_video"
+    if len(modes) == 1:
+        return next(iter(modes))
+    return "mixed"
 
 
 async def run_gemini_video_course(
@@ -488,28 +652,35 @@ async def run_gemini_video_course(
     start_time_seconds: int = 0,
     inter_video_delay_seconds: float = 0.0,
     transcript_provider: TranscriptProvider | None = None,
+    transcript_extractor: TranscriptExtractionService | None = None,
     audio_transcriber: AudioTranscriber | None = None,
     youtube_client: Any | None = None,
     user_gemini_api_key: str | None = None,
 ) -> list[tuple[UUID, PipelineResult]]:
-    """Analyze every video in playlist order with per-video checkpoint/resume."""
+    """Analyze every video in playlist order (transcript-first, Gemini video fallback)."""
+    settings = get_settings()
     state: dict[str, Any] = dict(initial_checkpoint)
-    state["analysis_mode"] = "gemini_video"
     state["daily_target_minutes"] = daily_target_minutes
     state["study_weekdays"] = study_weekdays
     state["start_time_seconds"] = max(0, int(start_time_seconds))
     state["playlist_total_count"] = len(video_ids)
+    force_refresh = bool(state.get("transcript_force_refresh"))
 
     completed_ids: list[str] = list(state.get("completed_video_ids") or [])
     results_json: dict[str, dict[str, Any]] = dict(state.get("video_results_by_id") or {})
     video_checkpoints: dict[str, dict[str, Any]] = dict(state.get("video_checkpoints") or {})
+    tx_meta: dict[str, dict[str, Any]] = dict(state.get("transcript_extraction") or {})
+    used_modes: set[str] = set()
     total = max(len(video_ids), 1)
 
     def _persist_state(stage_name: str, overall_pct: int, msg: str) -> None:
         state["completed_video_ids"] = completed_ids
         state["video_results_by_id"] = results_json
         state["video_checkpoints"] = video_checkpoints
+        state["transcript_extraction"] = tx_meta
         state["playlist_completed_count"] = len(completed_ids)
+        if used_modes:
+            state["analysis_mode"] = _resolve_overall_analysis_mode(used_modes)
         with factory() as cp_db:
             cp_job = cp_db.scalar(select(ProcessingJob).where(ProcessingJob.id == job_id))
             if cp_job is None:
@@ -532,12 +703,20 @@ async def run_gemini_video_course(
     for idx, vid in enumerate(video_ids):
         vid_key = str(vid)
         if vid_key in completed_ids and vid_key in results_json:
-            ordered_results.append((vid, PipelineResult.model_validate(results_json[vid_key])))
+            cached_res = PipelineResult.model_validate(results_json[vid_key])
+            used_modes.add(
+                "transcript"
+                if cached_res.analysis_mode in ("transcript", "transcript_fallback")
+                else "gemini_video"
+            )
+            ordered_results.append((vid, cached_res))
             continue
 
         if idx > 0 and inter_video_delay_seconds > 0:
             await asyncio.sleep(inter_video_delay_seconds)
 
+        existing_user_tx: TranscriptData | None = None
+        real_duration_seconds: int | None = None
         with factory() as v_db:
             video = VideoRepository(v_db).get_by_id(user_id, vid)
             if video is None:
@@ -574,21 +753,17 @@ async def run_gemini_video_course(
                         ]
                     v_db.commit()
                     v_db.refresh(video)
-            resolved_dur = video.duration_seconds if video.duration_seconds > 0 else 600
-            video_start = max(0, int(start_time_seconds)) if len(video_ids) == 1 else 0
-            if video_start >= resolved_dur:
-                err = LLMError(
-                    f"Selected starting point ({video_start}s) must be shorter than "
-                    f"video duration ({resolved_dur}s)."
-                )
-                err.code = "invalid_start_time"
-                err.http_status = 422
-                raise err
+            real_duration_seconds = video.duration_seconds if video.duration_seconds > 0 else None
+            video_start = int(start_time_seconds) if len(video_ids) == 1 else 0
+            _validate_start_time(video_start, real_duration_seconds)
+            pref_row = TranscriptRepository(v_db).get_preferred_for_video(user_id, vid)
+            if pref_row is not None:
+                existing_user_tx = _transcript_row_to_data(pref_row)
             v_input = VideoAnalysisInput(
                 video_id=video.youtube_video_id,
                 video_url=video.source_url,
                 title=video.title,
-                duration_seconds=resolved_dur,
+                duration_seconds=real_duration_seconds or 0,
                 description=video.description or "",
                 chapters=build_video_chapters(video),
                 start_time_seconds=video_start,
@@ -596,117 +771,285 @@ async def run_gemini_video_course(
 
         base_pct = int((idx / total) * 90)
         span_pct = max(1, int(90 / total))
+        prefix = f"[{idx + 1}/{len(video_ids)}] " if len(video_ids) > 1 else ""
 
-        def _on_progress(
-            stage_name: str,
-            stage_pct: int,
-            cp_dict: dict[str, Any],
-            *,
-            _vid_key: str = vid_key,
-            _base: int = base_pct,
-            _span: int = span_pct,
-            _idx: int = idx,
-            _title: str = v_input.title,
-        ) -> None:
-            video_checkpoints[_vid_key] = cp_dict
-            overall = _base + int((stage_pct / 100.0) * _span)
-            prefix = f"[{_idx + 1}/{len(video_ids)}] " if len(video_ids) > 1 else ""
+        # Step 1: Prefer existing per-user transcript (user uploads beat unofficial rows).
+        res: PipelineResult | None = None
+        if existing_user_tx is not None:
+            sliced_tx = existing_user_tx
+            if v_input.start_time_seconds > 0 and existing_user_tx.has_timestamps:
+                try:
+                    sliced_tx = slice_transcript_from_start(
+                        existing_user_tx, v_input.start_time_seconds
+                    )
+                except TranscriptError:
+                    sliced_tx = existing_user_tx
+            used_modes.add("transcript")
             _persist_state(
-                stage_name,
-                overall,
-                f"{prefix}Analyzing '{_title}': {stage_name.replace('_', ' ')}",
+                "segmenting",
+                base_pct,
+                f"{prefix}Analyzing '{v_input.title}' from saved transcript...",
+            )
+            res = await _run_transcript_pipeline(
+                llm=llm,
+                v_input=v_input,
+                transcript=sliced_tx,
+                analysis_mode="transcript",
+                persist_state=_persist_state,
+                base_pct=base_pct,
+                span_pct=span_pct,
             )
 
-        logger.info(
-            "Job %s analyzing video %d/%d (%s, duration=%ds, start=%ds)",
-            job_id,
-            idx + 1,
-            len(video_ids),
-            v_input.video_id,
-            v_input.duration_seconds,
-            v_input.start_time_seconds,
-        )
-        runner = VideoAnalysisRunner(llm, on_stage_progress=_on_progress)
-        saved_cp = video_checkpoints.get(vid_key)
-        try:
-            if v_input.duration_seconds > GEMINI_MAX_VIDEO_OFFSET_SECONDS:
-                offset_err = LLMError(
-                    f"Video duration ({v_input.duration_seconds}s) exceeds Gemini YouTube "
-                    f"URL offset limit of 16:39:59 ({GEMINI_MAX_VIDEO_OFFSET_SECONDS}s)."
-                )
-                offset_err.code = "llm_video_offset_exceeded"
-                offset_err.http_status = 422
-                raise offset_err
-            res = await runner.run(v_input, checkpoint=saved_cp)
-        except LLMError as exc:
-            if exc.code not in FALLBACK_ELIGIBLE_CODES:
-                raise
-            logger.warning(
-                "Job %s video %s Gemini analysis failed (%s); attempting content fallbacks.",
-                job_id,
-                v_input.video_id,
-                exc.code,
-            )
+        # Step 2: Transcript-first multi-strategy extraction (never fails the job on error).
+        tx_already_attempted = False
+        if res is None and transcript_extractor is not None:
+            tx_already_attempted = True
             _persist_state(
                 "fetching_transcript",
                 base_pct,
-                f"Gemini video analysis unavailable ({exc.code}); checking transcript fallback...",
+                f"{prefix}Fetching transcript for '{v_input.title}'...",
             )
-            settings = get_settings()
             try:
-                fb_tx, fb_mode = await attempt_video_content_fallback(
-                    video_id=v_input.video_id,
-                    video_url=v_input.video_url,
-                    primary_error_code=exc.code,
-                    primary_error_message=exc.message,
-                    start_time_seconds=v_input.start_time_seconds,
-                    unofficial_enabled=settings.enable_unofficial_transcripts,
-                    transcript_provider=transcript_provider,
-                    audio_transcriber=audio_transcriber,
-                    gemini_api_key=user_gemini_api_key,
-                    gemini_model=getattr(llm, "model_name", settings.gemini_model),
+                extracted = await transcript_extractor.get_transcript(
+                    v_input.video_id,
+                    known_duration_seconds=real_duration_seconds,
+                    force_refresh=force_refresh,
                 )
-            except TranscriptError as fb_exc:
-                combined = LLMProviderError(fb_exc.message)
-                combined.code = exc.code
-                combined.http_status = exc.http_status
-                raise combined from fb_exc
+                quality = extracted.quality
+                tx_meta[vid_key] = {
+                    "provider": extracted.extraction_provider,
+                    "language": extracted.language,
+                    "quality": quality.classification if quality else "valid",
+                    "word_count": (
+                        quality.word_count
+                        if quality
+                        else len(extracted.transcript_text.split())
+                    ),
+                }
+                discovered_duration = (
+                    int(extracted.duration_seconds)
+                    if extracted.duration_seconds and extracted.duration_seconds > 0
+                    else None
+                )
+                effective_duration = real_duration_seconds or discovered_duration
+                _validate_start_time(v_input.start_time_seconds, effective_duration)
+                if discovered_duration is not None and real_duration_seconds is None:
+                    real_duration_seconds = discovered_duration
+                if (
+                    (discovered_duration is not None and v_input.duration_seconds <= 0)
+                    or (extracted.title and v_input.title == v_input.video_id)
+                ):
+                    v_input = VideoAnalysisInput(
+                        video_id=v_input.video_id,
+                        video_url=v_input.video_url,
+                        title=(
+                            extracted.title[:300]
+                            if (extracted.title and v_input.title == v_input.video_id)
+                            else v_input.title
+                        ),
+                        duration_seconds=real_duration_seconds or v_input.duration_seconds,
+                        description=v_input.description,
+                        chapters=v_input.chapters,
+                        start_time_seconds=v_input.start_time_seconds,
+                    )
+                prefer_video_for_partial = (
+                    quality is not None
+                    and quality.classification == "incomplete"
+                    and settings.transcript_partial_policy == "prefer_video"
+                    and _llm_supports_video(llm)
+                    and (
+                        real_duration_seconds is None
+                        or real_duration_seconds <= GEMINI_MAX_VIDEO_OFFSET_SECONDS
+                    )
+                )
+                if prefer_video_for_partial:
+                    logger.info(
+                        "Job %s video %s transcript is incomplete (%s); preferring Gemini video.",
+                        job_id,
+                        v_input.video_id,
+                        ",".join(quality.reasons) if quality else "",
+                    )
+                    tx_meta[vid_key]["routed_to"] = "gemini_video"
+                else:
+                    # Backfill missing video metadata only where empty.
+                    with factory() as meta_db:
+                        v_row = VideoRepository(meta_db).get_by_id(user_id, vid)
+                        if v_row is not None:
+                            changed = False
+                            if extracted.title and v_row.title == v_row.youtube_video_id:
+                                v_row.title = extracted.title[:300]
+                                changed = True
+                            if (not v_row.duration_seconds) and extracted.duration_seconds:
+                                v_row.duration_seconds = int(extracted.duration_seconds)
+                                changed = True
+                            if (not v_row.chapters) and extracted.chapters:
+                                v_row.chapters = [
+                                    {
+                                        "index": c_idx,
+                                        "title": ch.get("title"),
+                                        "start_seconds": ch.get("start_seconds"),
+                                        "end_seconds": None,
+                                    }
+                                    for c_idx, ch in enumerate(extracted.chapters)
+                                    if ch.get("title") and ch.get("start_seconds") is not None
+                                ]
+                                changed = True
+                            if (not v_row.thumbnail_url) and extracted.thumbnail_url:
+                                v_row.thumbnail_url = extracted.thumbnail_url[:1024]
+                                changed = True
+                            if changed:
+                                if len(video_ids) == 1 and extracted.title:
+                                    c_row = CourseRepository(meta_db).get_by_id(user_id, course_id)
+                                    if c_row is not None and c_row.title == v_row.youtube_video_id:
+                                        c_row.title = extracted.title[:300]
+                                meta_db.commit()
+                    tx_data = extracted.to_transcript_data()
+                    _persist_fallback_transcript(
+                        factory, user_id=user_id, video_id=vid, transcript=tx_data
+                    )
+                    sliced_tx = tx_data
+                    if v_input.start_time_seconds > 0 and tx_data.has_timestamps:
+                        try:
+                            sliced_tx = slice_transcript_from_start(
+                                tx_data, v_input.start_time_seconds
+                            )
+                        except TranscriptError:
+                            sliced_tx = tx_data
+                    tx_meta[vid_key]["routed_to"] = "transcript"
+                    used_modes.add("transcript")
+                    res = await _run_transcript_pipeline(
+                        llm=llm,
+                        v_input=v_input,
+                        transcript=sliced_tx,
+                        analysis_mode="transcript",
+                        persist_state=_persist_state,
+                        base_pct=base_pct,
+                        span_pct=span_pct,
+                    )
+            except ExtractionError as exc:
+                tx_meta[vid_key] = {
+                    "code": exc.code,
+                    "category": exc.category,
+                    "providers_tried": list(exc.provider_outcomes.keys()),
+                    "routed_to": "gemini_video",
+                }
+                logger.warning(
+                    "Job %s transcript-first unavailable for %s (%s); continuing to Gemini video.",
+                    job_id,
+                    v_input.video_id,
+                    exc.code,
+                )
 
-            _persist_fallback_transcript(factory, user_id=user_id, video_id=vid, transcript=fb_tx)
+        # Step 3: Gemini direct-video path (preserved verbatim when no transcript used).
+        if res is None:
+            if not _llm_supports_video(llm):
+                err = LLMError(
+                    "No usable transcript was available for this video, and your active LLM "
+                    "provider does not support native YouTube video analysis. Switch to Google "
+                    "Gemini in Settings -> API Providers, or upload a transcript."
+                )
+                err.code = "llm_video_provider_required"
+                err.http_status = 422
+                raise err
 
-            def _on_tx_stage(
-                tx_cp: PipelineCheckpoint,
+            def _on_progress(
+                stage_name: str,
+                stage_pct: int,
+                cp_dict: dict[str, Any],
                 *,
+                _vid_key: str = vid_key,
                 _base: int = base_pct,
                 _span: int = span_pct,
+                _prefix: str = prefix,
                 _title: str = v_input.title,
-                _mode: str = fb_mode,
             ) -> None:
+                video_checkpoints[_vid_key] = cp_dict
+                overall = _base + int((stage_pct / 100.0) * _span)
                 _persist_state(
-                    tx_cp.current_stage,
-                    _base + int(0.5 * _span),
-                    f"Analyzing '{_title}' via {_mode.replace('_', ' ')}: "
-                    f"{tx_cp.current_stage.replace('_', ' ')}",
+                    stage_name,
+                    overall,
+                    f"{_prefix}Analyzing '{_title}': {stage_name.replace('_', ' ')}",
                 )
 
-            relevant_chapters = (
-                [
-                    ch
-                    for ch in v_input.chapters
-                    if ch.start_seconds >= v_input.start_time_seconds - 60
-                ]
-                if v_input.start_time_seconds > 0
-                else v_input.chapters
+            used_modes.add("gemini_video")
+            logger.info(
+                "Job %s analyzing video %d/%d (%s, duration=%ds, start=%ds)",
+                job_id,
+                idx + 1,
+                len(video_ids),
+                v_input.video_id,
+                v_input.duration_seconds,
+                v_input.start_time_seconds,
             )
-            tx_runner = PipelineRunner(llm, on_stage_complete=_on_tx_stage)  # type: ignore[arg-type]
-            tx_res = await tx_runner.run(
-                video_id=v_input.video_id,
-                title=v_input.title,
-                transcript=fb_tx,
-                video_duration_seconds=float(v_input.duration_seconds),
-                chapters=relevant_chapters or None,
-            )
-            res = tx_res.model_copy(update={"analysis_mode": fb_mode})
+            if v_input.duration_seconds <= 0:
+                v_input = VideoAnalysisInput(
+                    video_id=v_input.video_id,
+                    video_url=v_input.video_url,
+                    title=v_input.title,
+                    duration_seconds=max(v_input.start_time_seconds + 600, 600),
+                    description=v_input.description,
+                    chapters=v_input.chapters,
+                    start_time_seconds=v_input.start_time_seconds,
+                )
+            runner = VideoAnalysisRunner(llm, on_stage_progress=_on_progress)
+            saved_cp = video_checkpoints.get(vid_key)
+            try:
+                if v_input.duration_seconds > GEMINI_MAX_VIDEO_OFFSET_SECONDS:
+                    offset_err = LLMError(
+                        f"Video duration ({v_input.duration_seconds}s) exceeds Gemini YouTube "
+                        f"URL offset limit of 16:39:59 ({GEMINI_MAX_VIDEO_OFFSET_SECONDS}s)."
+                    )
+                    offset_err.code = "llm_video_offset_exceeded"
+                    offset_err.http_status = 422
+                    raise offset_err
+                res = await runner.run(v_input, checkpoint=saved_cp)
+            except LLMError as exc:
+                if exc.code not in FALLBACK_ELIGIBLE_CODES:
+                    raise
+                logger.warning(
+                    "Job %s video %s Gemini analysis failed (%s); attempting content fallbacks.",
+                    job_id,
+                    v_input.video_id,
+                    exc.code,
+                )
+                _persist_state(
+                    "fetching_transcript",
+                    base_pct,
+                    f"Gemini video analysis unavailable ({exc.code}); checking content fallback...",
+                )
+                try:
+                    fb_tx, fb_mode = await attempt_video_content_fallback(
+                        video_id=v_input.video_id,
+                        video_url=v_input.video_url,
+                        primary_error_code=exc.code,
+                        primary_error_message=exc.message,
+                        start_time_seconds=v_input.start_time_seconds,
+                        unofficial_enabled=settings.enable_unofficial_transcripts,
+                        transcript_provider=transcript_provider,
+                        audio_transcriber=audio_transcriber,
+                        gemini_api_key=user_gemini_api_key,
+                        gemini_model=getattr(llm, "model_name", settings.gemini_model),
+                        skip_transcript_tier=tx_already_attempted,
+                    )
+                except TranscriptError as fb_exc:
+                    combined = LLMProviderError(fb_exc.message)
+                    combined.code = exc.code
+                    combined.http_status = exc.http_status
+                    raise combined from fb_exc
+
+                _persist_fallback_transcript(
+                    factory, user_id=user_id, video_id=vid, transcript=fb_tx
+                )
+                res = await _run_transcript_pipeline(
+                    llm=llm,
+                    v_input=v_input,
+                    transcript=fb_tx,
+                    analysis_mode=fb_mode,
+                    persist_state=_persist_state,
+                    base_pct=base_pct,
+                    span_pct=span_pct,
+                )
+
         results_json[vid_key] = res.model_dump(mode="json")
         if vid_key not in completed_ids:
             completed_ids.append(vid_key)
@@ -716,6 +1059,15 @@ async def run_gemini_video_course(
             int(((idx + 1) / total) * 90),
             f"Completed video {idx + 1} of {len(video_ids)}: {v_input.title}",
         )
+
+    # Clear one-shot force-refresh flag after loop finishes.
+    state["transcript_force_refresh"] = False
+    state["analysis_mode"] = _resolve_overall_analysis_mode(used_modes)
+    with factory() as fin_db:
+        fin_job = fin_db.scalar(select(ProcessingJob).where(ProcessingJob.id == job_id))
+        if fin_job is not None:
+            fin_job.checkpoint_data = dict(state)
+            fin_db.commit()
 
     # Refresh course duration sum when playlist items started at 0.
     with factory() as dur_db:

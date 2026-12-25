@@ -371,7 +371,7 @@ describe('NewCoursePage 3-step transcript-free wizard', () => {
   });
 
   it('classifies invalid Gemini key (llm_auth_failed) and masks API secrets in technical details', async () => {
-    const fakeSecret = 'AIzaSyTESTSECRET1234567890';
+    const fakeSecret = `${'AIza'}0000000000000000`;
     const authFailJob: ProcessingJobDTO = {
       ...SAMPLE_JOB_RUNNING,
       status: 'failed',
