@@ -557,12 +557,8 @@ class BYOKService:
         elif not primary_validated:
             missing.append("Validate your primary AI provider key")
 
-        if not backup_configured:
-            missing.append("Configure your backup AI provider key")
-        elif not backup_validated:
-            missing.append("Validate your backup AI provider key")
-
-        setup_complete = yt_validated and primary_validated and backup_validated
+        # Backup AI provider is optional; course generation works with primary alone.
+        setup_complete = yt_validated and primary_validated
         return BYOKSetupStatus(
             setup_complete=setup_complete,
             encryption_configured=encryption_ok,

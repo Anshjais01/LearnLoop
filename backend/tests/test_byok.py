@@ -878,6 +878,72 @@ async def test_end_to_end_definition_of_done_with_groq_fallback(
     assert usage.status_code == 200
     assert FAKE_GEMINI_KEY not in usage.text
     assert FAKE_GROQ_KEY not in usage.text
-    assert any(r["provider"] == "groq" and r["fallback_count"] > 0 for r in usage.json()["summary"])
-    assert any(r["provider"] == "gemini" and r["status"] == "error" for r in usage.json()["recent"])
+    assert any(
+        r["provider"] == "groq" and r["fallback_count"] > 0 for r in usage.json()["summary"]
+    )
+    assert any(
+        r["provider"] == "gemini" and r["status"] == "error" for r in usage.json()["recent"]
+    )
+
+
+def test_backup_ai_provider_is_optional_for_setup_and_course_creation(
+    env: tuple[TestClient, sessionmaker[Session], Settings],
+) -> None:
+    """YouTube + primary AI validated is sufficient; backup AI is optional."""
+    from app.services.youtube.client import VideoMetadata
+
+    client, factory, settings = env
+    hdr, user_id_str = _signup(client, "nobackup@example.com")
+    user_id = UUID(user_id_str)
+
+    with factory() as db:
+        svc = BYOKService(db, settings=settings)
+        yt = svc.upsert_credential(
+            user_id,
+            provider="youtube",
+            credential_type=CredentialType.YOUTUBE,
+            api_key=FAKE_YT_KEY,
+        )
+        yt.validation_status = ValidationStatus.VALID
+        prim = svc.upsert_credential(
+            user_id,
+            provider="gemini",
+            credential_type=CredentialType.LLM,
+            api_key=FAKE_GEMINI_KEY,
+        )
+        prim.validation_status = ValidationStatus.VALID
+        svc.update_ai_config(
+            user_id,
+            primary_provider_id=prim.id,
+            primary_model="gemini-2.5-flash",
+            fallback_enabled=True,
+        )
+        db.commit()
+
+    status = client.get("/api/v1/byok/status", headers=hdr).json()
+    assert status["setup_complete"] is True
+    assert status["backup_configured"] is False
+    assert status["backup_validated"] is False
+    assert status["missing_steps"] == []
+
+    # Course creation succeeds without any backup provider configured.
+    fake_meta = VideoMetadata(
+        video_id="dQw4w9WgXcQ",
+        title="No Backup Needed",
+        description="Works with primary alone",
+        channel_title="Channel",
+        duration_seconds=300,
+    )
+    with patch("app.services.youtube.client.YouTubeClient.get_video", return_value=fake_meta):
+        created = client.post(
+            "/api/v1/courses",
+            json={"source_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
+            headers=hdr,
+        )
+    assert created.status_code == 201, created.text
+
+    # Runtime provider resolves cleanly with no backup LLM.
+    with factory() as db:
+        resolved = BYOKService(db, settings=settings).resolve_llm_provider(user_id)
+        assert resolved._backup is None
 

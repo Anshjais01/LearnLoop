@@ -236,10 +236,38 @@ describe('BYOK API Providers UI', () => {
     );
     expect(screen.getByText('Connect your API keys to generate courses')).toBeInTheDocument();
     expect(screen.getByText('Configure your primary AI provider key')).toBeInTheDocument();
+    expect(screen.getByText(/backup AI key is optional/i)).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /configure api keys/i })).toHaveAttribute(
       'href',
       '/settings/api-providers',
     );
+  });
+
+  it('offers Add backup key or Skip for now when only backup AI is missing', () => {
+    const onSkipBackup = vi.fn();
+    const readyNoBackup = {
+      ...STATUS_INCOMPLETE,
+      setup_complete: true,
+      youtube_configured: true,
+      youtube_validated: true,
+      primary_configured: true,
+      primary_validated: true,
+      backup_configured: false,
+      backup_validated: false,
+      missing_steps: [],
+    };
+    render(
+      <MemoryRouter>
+        <BYOKOnboardingBanner status={readyNoBackup} onSkipBackup={onSkipBackup} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByText('Add a backup AI key (optional)')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /add backup key/i })).toHaveAttribute(
+      'href',
+      '/settings/api-providers',
+    );
+    fireEvent.click(screen.getByRole('button', { name: /skip for now/i }));
+    expect(onSkipBackup).toHaveBeenCalledTimes(1);
   });
 
   it('displays lifecycle metadata dates, 90-day reminder, mark rotated, and dismiss actions', () => {

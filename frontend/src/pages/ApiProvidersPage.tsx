@@ -270,7 +270,7 @@ export function ApiProvidersPage() {
       done: Boolean(status?.primary_validated),
     },
     {
-      label: `Backup AI (${status?.backup_provider ?? backupProvider})`,
+      label: `Backup AI (${status?.backup_provider ?? backupProvider}) · Optional`,
       done: Boolean(status?.backup_validated),
     },
   ];
@@ -402,8 +402,8 @@ export function ApiProvidersPage() {
 
             <BYOKKeySection
               title="C. Backup AI Provider"
-              subtitle="Used automatically only for eligible transient errors (timeout, high demand, connection issues) when fallback is enabled. Never silently switches on invalid keys or billing exhaustion."
-              badge="Default: Groq"
+              subtitle="Optional. Used automatically only for eligible transient errors (timeout, high demand, connection issues) when fallback is enabled. Never silently switches on invalid keys or billing exhaustion."
+              badge="Optional · Default: Groq"
               providers={llmProviders}
               selectedProvider={backupProvider}
               onProviderChange={setBackupProvider}

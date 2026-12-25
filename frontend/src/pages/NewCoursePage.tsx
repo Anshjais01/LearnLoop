@@ -41,6 +41,7 @@ export function NewCoursePage() {
   const { data: byokStatus } = useBYOKStatus();
 
   const [step, setStep] = useState<WizardStep>('url');
+  const [backupPromptDismissed, setBackupPromptDismissed] = useState(false);
   const [url, setUrl] = useState(params.get('url') ?? '');
   const [startMode, setStartMode] = useState<StartPointMode>('beginning');
   const [startHours, setStartHours] = useState('');
@@ -146,6 +147,17 @@ export function NewCoursePage() {
         {byokStatus && !byokStatus.setup_complete && (
           <BYOKOnboardingBanner status={byokStatus} />
         )}
+
+        {byokStatus &&
+          byokStatus.setup_complete &&
+          !byokStatus.backup_validated &&
+          !backupPromptDismissed &&
+          step === 'url' && (
+            <BYOKOnboardingBanner
+              status={byokStatus}
+              onSkipBackup={() => setBackupPromptDismissed(true)}
+            />
+          )}
 
         {step === 'url' && !(byokStatus && !byokStatus.setup_complete) && (
           <div className="space-y-4 sm:space-y-5 min-w-0">
