@@ -7,7 +7,7 @@
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "https://learnloop-backend-pearl.vercel.app/api/$1"
+      "destination": "https://kramet-api-408379101.eastasia.cloudapp.azure.com/api/$1"
     },
     {
       "source": "/(.*)",
