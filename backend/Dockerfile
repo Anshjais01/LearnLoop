@@ -30,7 +30,7 @@ RUN useradd --create-home --shell /usr/sbin/nologin appuser
 # Install Python runtime dependencies (including optional transcripts extra).
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project --extra transcripts
-RUN python -c "import youtube_transcript_api; print('youtube-transcript-api OK')"
+RUN uv run python -c "import youtube_transcript_api; print('youtube-transcript-api OK')"
 
 # Copy application code, Alembic migrations, and isolated Node extractor.
 COPY alembic.ini ./
