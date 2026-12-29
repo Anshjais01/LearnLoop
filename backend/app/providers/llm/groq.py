@@ -34,4 +34,5 @@ class GroqBYOKProvider(OpenAICompatibleBYOKProvider):
             timeout_seconds=timeout_seconds,
             http_client=http_client,
             enforce_ssrf=enforce_ssrf,
+            max_output_tokens=8192,
         )

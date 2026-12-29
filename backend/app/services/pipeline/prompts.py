@@ -159,6 +159,9 @@ def build_notes_prompt(
     topic: ValidatedTopic,
     transcript_slice: str,
     has_timestamps: bool,
+    course_summary: str | None = None,
+    topic_outline: list[str] | None = None,
+    completed_lessons: list[str] | None = None,
 ) -> str:
     ts_rule = (
         "Include accurate integer timestamp_seconds copied from the seconds after '|' in the "
@@ -166,10 +169,21 @@ def build_notes_prompt(
         if has_timestamps
         else "Set timestamp_seconds to null (no timestamps available)."
     )
+    context_lines: list[str] = [f"Course: {title}"]
+    if course_summary:
+        context_lines.append(f"Course summary: {course_summary}")
+    if topic_outline:
+        context_lines.append("Full topic outline: " + " | ".join(topic_outline))
+    if completed_lessons:
+        context_lines.append(
+            "Already completed lessons (maintain consistent terminology; do NOT repeat them): "
+            + ", ".join(completed_lessons)
+        )
+    context_lines.append(f"Current lesson topic: {topic.title}")
+    context_lines.append(f"Summary hint: {topic.summary}")
+    header = "\n".join(context_lines)
     return (
-        f"Course: {title}\n"
-        f"Lesson topic: {topic.title}\n"
-        f"Summary hint: {topic.summary}\n\n"
+        f"{header}\n\n"
         "Write crisp, scannable study notes grounded ONLY in the transcript below. "
         f"{ts_rule}\n\n"
         "TRANSCRIPT SLICE:\n"
@@ -184,6 +198,9 @@ def build_quiz_prompt(
     transcript_slice: str,
     has_timestamps: bool,
     question_count: int = 3,
+    course_summary: str | None = None,
+    topic_outline: list[str] | None = None,
+    completed_lessons: list[str] | None = None,
 ) -> str:
     ts_rule = (
         "Set evidence_timestamp to the exact integer seconds after '|' in the "
@@ -191,9 +208,17 @@ def build_quiz_prompt(
         if has_timestamps
         else "Set evidence_timestamp to null (no timestamps available)."
     )
+    context_lines: list[str] = [f"Course: {title}"]
+    if course_summary:
+        context_lines.append(f"Course summary: {course_summary}")
+    if topic_outline:
+        context_lines.append("Full topic outline: " + " | ".join(topic_outline))
+    if completed_lessons:
+        context_lines.append("Already completed lessons: " + ", ".join(completed_lessons))
+    context_lines.append(f"Lesson topic: {topic.title}")
+    header = "\n".join(context_lines)
     return (
-        f"Course: {title}\n"
-        f"Lesson topic: {topic.title}\n\n"
+        f"{header}\n\n"
         f"Create {question_count} multiple-choice comprehension questions testing key concepts "
         "actually taught in the transcript below.\n"
         "Each question MUST include a verbatim `evidence_quote` copied word-for-word from the "

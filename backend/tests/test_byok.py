@@ -556,32 +556,44 @@ async def test_fallback_rules_and_usage_recording() -> None:
     assert wrapped.last_used_fallback is True
     assert recorded[-1] == ("groq", "success", True, None)
 
-    # 2. Invalid credentials -> NEVER falls back silently
+    # 2. Invalid credentials -> skip primary retries, switch immediately to user's backup
     err_auth = LLMProviderError("Invalid key")
     err_auth.code = "llm_auth_failed"
     primary_auth = _StubBYOKLLM("gemini", "gemini-2.5-flash", fail_with=err_auth)
-    backup_unused = _StubBYOKLLM("groq", "llama-3.3-70b-versatile")
+    backup_auth = _StubBYOKLLM("groq", "llama-3.3-70b-versatile", response_text="from-groq-auth")
     wrapped_auth = FallbackBYOKLLMProvider(
-        primary_auth, backup=backup_unused, fallback_enabled=True
+        primary_auth, backup=backup_auth, fallback_enabled=True
     )
-    with pytest.raises(LLMError) as exc_a:
-        await wrapped_auth.generate_text("Hi")
-    assert exc_a.value.code == "llm_auth_failed"
-    assert backup_unused.calls == 0
+    out_auth = await wrapped_auth.generate_text("Hi")
+    assert out_auth.value == "from-groq-auth"
+    assert primary_auth.calls == 1
+    assert backup_auth.calls == 1
+    assert wrapped_auth.last_used_fallback is True
 
-    # 3. Quota/billing exhaustion -> NEVER falls back silently
+    # 3. Quota/billing exhaustion -> skip primary retries, switch immediately to user's backup
     err_quota = LLMProviderError("Billing quota exceeded")
     err_quota.code = "llm_quota_exceeded"
     primary_quota = _StubBYOKLLM("gemini", "gemini-2.5-flash", fail_with=err_quota)
+    backup_quota = _StubBYOKLLM("groq", "llama-3.3-70b-versatile", response_text="from-groq-quota")
     wrapped_quota = FallbackBYOKLLMProvider(
-        primary_quota, backup=backup_unused, fallback_enabled=True
+        primary_quota, backup=backup_quota, fallback_enabled=True
     )
-    with pytest.raises(LLMError) as exc_q:
-        await wrapped_quota.generate_text("Hi")
-    assert exc_q.value.code == "llm_quota_exceeded"
-    assert backup_unused.calls == 0
+    out_quota = await wrapped_quota.generate_text("Hi")
+    assert out_quota.value == "from-groq-quota"
+    assert primary_quota.calls == 1
+    assert backup_quota.calls == 1
+    assert wrapped_quota.last_used_fallback is True
+
+    # 3b. Quota exhaustion without backup -> raises with actionable Settings hint
+    primary_no_bk = _StubBYOKLLM("gemini", "gemini-2.5-flash", fail_with=err_quota)
+    wrapped_no_bk = FallbackBYOKLLMProvider(primary_no_bk, backup=None, fallback_enabled=True)
+    with pytest.raises(LLMError) as exc_nb:
+        await wrapped_no_bk.generate_text("Hi")
+    assert exc_nb.value.code == "llm_quota_exceeded"
+    assert "Settings -> API Providers" in exc_nb.value.message
 
     # 4. Fallback disabled -> does not switch even on 503
+    backup_unused = _StubBYOKLLM("groq", "llama-3.3-70b-versatile")
     wrapped_disabled = FallbackBYOKLLMProvider(
         _StubBYOKLLM("gemini", "gemini-2.5-flash", fail_with=err_503),
         backup=backup_unused,
