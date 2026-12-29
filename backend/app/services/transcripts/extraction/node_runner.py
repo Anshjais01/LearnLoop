@@ -10,13 +10,15 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import weakref
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
 from app.core.crypto import sanitize_secret_text
-from app.services.transcripts.extraction.errors import ExtractionError
+from app.services.transcripts.extraction.errors import KNOWN_ERROR_CODES, ExtractionError
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +113,7 @@ class NodeExtractorRunner:
         extractor_dir: str | Path | None = None,
         timeout_seconds: float = 45.0,
         max_stdout_bytes: int = _MAX_STDOUT_BYTES,
+        max_concurrency: int = 4,
         script_path: str | Path | None = None,
         require_node_modules: bool = True,
     ) -> None:
@@ -121,8 +124,20 @@ class NodeExtractorRunner:
         )
         self._timeout_seconds = max(1.0, float(timeout_seconds))
         self._max_stdout_bytes = max_stdout_bytes
+        self._max_concurrency = max(1, int(max_concurrency))
+        self._semaphores: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakKeyDictionary()
         self._require_node_modules = require_node_modules
         self._missing_logged = False
+
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        sem = self._semaphores.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(self._max_concurrency)
+            self._semaphores[loop] = sem
+        return sem
 
     def _resolve_node_executable(self) -> str:
         node_path = shutil.which(self._node_binary)
@@ -234,28 +249,104 @@ class NodeExtractorRunner:
         *,
         node_bin: str,
         payload_bytes: bytes,
+        timeout_seconds: float,
     ) -> tuple[bytes, bytes, int]:
-        """Fallback for event loops without async subprocess support (e.g. Windows Selector)."""
-        completed = subprocess.run(
+        """Bounded fallback for event loops without async subprocess support (Windows Selector)."""
+        proc = subprocess.Popen(
             [node_bin, "--max-old-space-size=256", str(self._script_path)],
-            input=payload_bytes,
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             cwd=str(self._extractor_dir),
             env=_build_minimal_env(),
-            timeout=self._timeout_seconds,
-            check=False,
         )
-        stdout_bytes = completed.stdout or b""
-        if len(stdout_bytes) > self._max_stdout_bytes:
-            raise ExtractionError(
-                "malformed_response",
-                f"Node extractor output exceeded {self._max_stdout_bytes} byte limit.",
-                retryable=False,
-                permanent=False,
-                category="provider_broken",
+        timed_out = threading.Event()
+
+        def _kill_on_timeout() -> None:
+            timed_out.set()
+            with contextlib.suppress(Exception):
+                proc.kill()
+
+        timer = threading.Timer(timeout_seconds, _kill_on_timeout)
+        timer.daemon = True
+        timer.start()
+
+        stderr_chunks: list[bytes] = []
+
+        def _drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            remaining = 4096
+            with contextlib.suppress(Exception):
+                while True:
+                    chunk = proc.stderr.read(_READ_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    if remaining > 0:
+                        take = chunk[:remaining]
+                        stderr_chunks.append(take)
+                        remaining -= len(take)
+
+        stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        stderr_thread.start()
+
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            if proc.stdin is not None:
+                with contextlib.suppress(BrokenPipeError, OSError):
+                    proc.stdin.write(payload_bytes)
+                    proc.stdin.flush()
+                with contextlib.suppress(Exception):
+                    proc.stdin.close()
+
+            if proc.stdout is not None:
+                limit = self._max_stdout_bytes + 1
+                while True:
+                    to_read = min(_READ_CHUNK_BYTES, max(1, limit - total))
+                    chunk = proc.stdout.read(to_read)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > self._max_stdout_bytes:
+                        timer.cancel()
+                        with contextlib.suppress(Exception):
+                            proc.kill()
+                        with contextlib.suppress(Exception):
+                            proc.wait(timeout=5.0)
+                        raise ExtractionError(
+                            "malformed_response",
+                            f"Node extractor output exceeded {self._max_stdout_bytes} byte limit.",
+                            retryable=False,
+                            permanent=False,
+                            category="provider_broken",
+                        )
+                    chunks.append(chunk)
+
+            returncode = proc.wait(timeout=max(1.0, timeout_seconds))
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(Exception):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=5.0)
+            raise
+        finally:
+            timer.cancel()
+            with contextlib.suppress(Exception):
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            with contextlib.suppress(Exception):
+                if proc.stderr is not None:
+                    proc.stderr.close()
+            stderr_thread.join(timeout=1.0)
+
+        if timed_out.is_set():
+            raise subprocess.TimeoutExpired(
+                cmd=[node_bin, str(self._script_path)],
+                timeout=timeout_seconds,
             )
-        stderr_bytes = (completed.stderr or b"")[:4096]
-        return stdout_bytes, stderr_bytes, completed.returncode
+
+        return b"".join(chunks), b"".join(stderr_chunks)[:4096], returncode
 
     async def _run_raw(
         self,
@@ -263,47 +354,80 @@ class NodeExtractorRunner:
         payload: dict[str, Any],
         log_target: str,
         strategy: str,
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         """Execute extractor subprocess via stdin JSON and return decoded JSON envelope."""
+        effective_timeout = (
+            min(max(1.0, float(timeout_seconds)), self._timeout_seconds)
+            if timeout_seconds is not None
+            else self._timeout_seconds
+        )
         node_bin = self._resolve_node_executable()
         self._validate_runtime_files()
         payload_bytes = json.dumps(payload).encode("utf-8")
 
-        returncode: int | None
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                node_bin,
-                "--max-old-space-size=256",
-                str(self._script_path),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=str(self._extractor_dir),
-                env=_build_minimal_env(),
-            )
-        except NotImplementedError:
+        async with self._get_semaphore():
+            returncode: int | None
             try:
-                stdout_bytes, stderr_bytes, returncode = await asyncio.to_thread(
-                    self._run_subprocess_sync,
-                    node_bin=node_bin,
-                    payload_bytes=payload_bytes,
+                proc = await asyncio.create_subprocess_exec(
+                    node_bin,
+                    "--max-old-space-size=256",
+                    str(self._script_path),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=str(self._extractor_dir),
+                    env=_build_minimal_env(),
                 )
-            except subprocess.TimeoutExpired as exc:
-                logger.warning(
-                    "Node extractor timed out (%s, strategy=%s, timeout=%.1fs)",
-                    log_target,
-                    strategy,
-                    self._timeout_seconds,
-                )
-                raise ExtractionError(
-                    "timeout",
-                    f"Node extractor timed out after {self._timeout_seconds:.0f}s.",
-                    retryable=True,
-                    permanent=False,
-                    category="transient",
-                ) from exc
-            except ExtractionError:
-                raise
+            except NotImplementedError:
+                try:
+                    stdout_bytes, stderr_bytes, returncode = await asyncio.to_thread(
+                        self._run_subprocess_sync,
+                        node_bin=node_bin,
+                        payload_bytes=payload_bytes,
+                        timeout_seconds=effective_timeout,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    logger.warning(
+                        "Node extractor timed out (%s, strategy=%s, timeout=%.1fs)",
+                        log_target,
+                        strategy,
+                        effective_timeout,
+                    )
+                    raise ExtractionError(
+                        "timeout",
+                        f"Node extractor timed out after {effective_timeout:.0f}s.",
+                        retryable=True,
+                        permanent=False,
+                        category="transient",
+                    ) from exc
+                except ExtractionError:
+                    raise
+                except FileNotFoundError as exc:
+                    raise ExtractionError(
+                        "extractor_unavailable",
+                        f"Failed to launch Node.js executable '{self._node_binary}'.",
+                        retryable=False,
+                        permanent=False,
+                        category="provider_broken",
+                    ) from exc
+                except OSError as exc:
+                    raise ExtractionError(
+                        "extractor_unavailable",
+                        f"Could not start Node extractor subprocess: {exc}",
+                        retryable=False,
+                        permanent=False,
+                        category="provider_broken",
+                    ) from exc
+                except Exception as exc:
+                    raise ExtractionError(
+                        "provider_crash",
+                        f"Node extractor subprocess failed unexpectedly: {type(exc).__name__}",
+                        retryable=False,
+                        permanent=False,
+                        category="provider_broken",
+                    ) from exc
+                stderr_text = stderr_bytes.decode("utf-8", errors="replace")[:_MAX_STDERR_LOG_CHARS]
             except FileNotFoundError as exc:
                 raise ExtractionError(
                     "extractor_unavailable",
@@ -320,75 +444,52 @@ class NodeExtractorRunner:
                     permanent=False,
                     category="provider_broken",
                 ) from exc
-            except Exception as exc:
-                raise ExtractionError(
-                    "provider_crash",
-                    f"Node extractor subprocess failed unexpectedly: {type(exc).__name__}",
-                    retryable=False,
-                    permanent=False,
-                    category="provider_broken",
-                ) from exc
-            stderr_text = stderr_bytes.decode("utf-8", errors="replace")[:_MAX_STDERR_LOG_CHARS]
-        except FileNotFoundError as exc:
-            raise ExtractionError(
-                "extractor_unavailable",
-                f"Failed to launch Node.js executable '{self._node_binary}'.",
-                retryable=False,
-                permanent=False,
-                category="provider_broken",
-            ) from exc
-        except OSError as exc:
-            raise ExtractionError(
-                "extractor_unavailable",
-                f"Could not start Node extractor subprocess: {exc}",
-                retryable=False,
-                permanent=False,
-                category="provider_broken",
-            ) from exc
-        else:
-            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-            stderr_text = ""
-            try:
-                proc.stdin.write(payload_bytes)
-                await proc.stdin.drain()
-                proc.stdin.close()
+            else:
+                assert proc.stdin is not None
+                assert proc.stdout is not None
+                assert proc.stderr is not None
+                stderr_text = ""
+                try:
+                    proc.stdin.write(payload_bytes)
+                    await proc.stdin.drain()
+                    proc.stdin.close()
 
-                stdout_bytes, stderr_text, _ = await asyncio.wait_for(
-                    asyncio.gather(
-                        self._read_stdout_limited(proc.stdout),
-                        self._read_stderr_limited(proc.stderr),
-                        proc.wait(),
-                    ),
-                    timeout=self._timeout_seconds,
-                )
-            except TimeoutError as exc:
-                await self._terminate_proc(proc)
-                logger.warning(
-                    "Node extractor timed out (%s, strategy=%s, timeout=%.1fs)",
-                    log_target,
-                    strategy,
-                    self._timeout_seconds,
-                )
-                raise ExtractionError(
-                    "timeout",
-                    f"Node extractor timed out after {self._timeout_seconds:.0f}s.",
-                    retryable=True,
-                    permanent=False,
-                    category="transient",
-                ) from exc
-            except ExtractionError:
-                await self._terminate_proc(proc)
-                raise
-            except Exception as exc:
-                await self._terminate_proc(proc)
-                raise ExtractionError(
-                    "provider_crash",
-                    f"Node extractor subprocess failed unexpectedly: {type(exc).__name__}",
-                    retryable=False,
-                    permanent=False,
-                    category="provider_broken",
-                ) from exc
-            returncode = proc.returncode
+                    stdout_bytes, stderr_text, _ = await asyncio.wait_for(
+                        asyncio.gather(
+                            self._read_stdout_limited(proc.stdout),
+                            self._read_stderr_limited(proc.stderr),
+                            proc.wait(),
+                        ),
+                        timeout=effective_timeout,
+                    )
+                except TimeoutError as exc:
+                    await self._terminate_proc(proc)
+                    logger.warning(
+                        "Node extractor timed out (%s, strategy=%s, timeout=%.1fs)",
+                        log_target,
+                        strategy,
+                        effective_timeout,
+                    )
+                    raise ExtractionError(
+                        "timeout",
+                        f"Node extractor timed out after {effective_timeout:.0f}s.",
+                        retryable=True,
+                        permanent=False,
+                        category="transient",
+                    ) from exc
+                except ExtractionError:
+                    await self._terminate_proc(proc)
+                    raise
+                except Exception as exc:
+                    await self._terminate_proc(proc)
+                    raise ExtractionError(
+                        "provider_crash",
+                        f"Node extractor subprocess failed unexpectedly: {type(exc).__name__}",
+                        retryable=False,
+                        permanent=False,
+                        category="provider_broken",
+                    ) from exc
+                returncode = proc.returncode
 
         if stderr_text.strip():
             safe_stderr = sanitize_secret_text(stderr_text.strip(), ())
@@ -436,6 +537,7 @@ class NodeExtractorRunner:
         video_id: str,
         strategy: NodeStrategy,
         language: str = "en",
+        timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
         """Execute extractor subprocess via stdin JSON and return validated data dict."""
         norm_lang = self._validate_inputs(video_id, strategy, language)
@@ -443,6 +545,7 @@ class NodeExtractorRunner:
             payload={"video_id": video_id, "strategy": strategy, "language": norm_lang},
             log_target=f"video={video_id}",
             strategy=strategy,
+            timeout_seconds=timeout_seconds,
         )
         try:
             envelope = _ExtractorEnvelope.model_validate(decoded)
@@ -457,10 +560,11 @@ class NodeExtractorRunner:
 
         if not envelope.ok:
             err = envelope.error or _ErrorData(code="provider_crash", message="Unknown error")
+            safe_code = err.code if err.code in KNOWN_ERROR_CODES else "provider_unavailable"
             raise ExtractionError(
-                err.code,
+                safe_code,
                 err.message,
-                retryable=err.retryable,
+                retryable=err.retryable if safe_code == err.code else False,
             )
 
         if envelope.data is None:
@@ -474,7 +578,12 @@ class NodeExtractorRunner:
 
         return envelope.data.model_dump()
 
-    async def run_playlist(self, *, playlist_id: str) -> dict[str, Any]:
+    async def run_playlist(
+        self,
+        *,
+        playlist_id: str,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
         """Fetch public playlist metadata and items via youtubei.js subprocess."""
         cleaned = (playlist_id or "").strip()
         if not _PLAYLIST_ID_RE.match(cleaned):
@@ -489,6 +598,7 @@ class NodeExtractorRunner:
             payload={"playlist_id": cleaned, "strategy": "youtubei_playlist"},
             log_target=f"playlist={cleaned}",
             strategy="youtubei_playlist",
+            timeout_seconds=timeout_seconds,
         )
         try:
             envelope = _PlaylistEnvelope.model_validate(decoded)
@@ -503,7 +613,12 @@ class NodeExtractorRunner:
 
         if not envelope.ok:
             err = envelope.error or _ErrorData(code="provider_crash", message="Unknown error")
-            raise ExtractionError(err.code, err.message, retryable=err.retryable)
+            safe_code = err.code if err.code in KNOWN_ERROR_CODES else "provider_unavailable"
+            raise ExtractionError(
+                safe_code,
+                err.message,
+                retryable=err.retryable if safe_code == err.code else False,
+            )
 
         if envelope.data is None:
             raise ExtractionError(

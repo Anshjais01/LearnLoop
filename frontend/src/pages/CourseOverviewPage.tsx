@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, CheckCircle2, Play, Trash2 } from 'lucide-react';
 import { AppShell } from '@/components/layout';
 import { Button, Card, Chip, Dialog, ProgressBar, Skeleton, Tabs, type ChipTone } from '@/components/ui';
+import { classifyJobError } from '@/features/course-new/jobErrors';
 import { JobProgressStepper } from '@/features/course-new/JobProgressStepper';
 import { TranscriptPanel } from '@/features/course-new/TranscriptPanel';
 import { TopicEditor } from '@/features/course-editor/TopicEditor';
@@ -106,6 +107,22 @@ export function CourseOverviewPage() {
     );
   }
 
+  const latestJobActive =
+    liveJob?.status === 'queued' || liveJob?.status === 'running';
+  const latestJobFailed = liveJob?.status === 'failed';
+  const latestJobError = latestJobFailed
+    ? classifyJobError(
+        liveJob.error_code,
+        liveJob.error_detail,
+        undefined,
+        { checkpoint: liveJob.checkpoint },
+      )
+    : null;
+  const showTranscriptPanel =
+    (course.status === 'needs_transcript' && !latestJobActive) ||
+    (latestJobFailed &&
+      Boolean(latestJobError?.transcriptActionable || course.status === 'failed'));
+
   const remainingLabel =
     topics.length > 0 && outlineDurationSeconds > 0
       ? (totalLessons > 0 && completedLessons >= totalLessons) || remainingSeconds === 0
@@ -193,11 +210,17 @@ export function CourseOverviewPage() {
             isRetrying={retryJob.isPending}
             onRetry={() => retryJob.mutate(liveJob.id)}
             onOpenCourse={() => setActiveJobId(null)}
+            hideContinueButton
           />
         )}
 
-        {course.status === 'needs_transcript' && !liveJob && (
+        {showTranscriptPanel && (
           <TranscriptPanel
+            heading={
+              latestJobFailed
+                ? 'Upload or paste a transcript to continue'
+                : 'Upload or paste a transcript'
+            }
             isBusy={pasteTranscript.isPending || uploadTranscript.isPending}
             error={transcriptError}
             onPaste={async (content, format) => {

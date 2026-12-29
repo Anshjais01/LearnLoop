@@ -99,7 +99,7 @@ class TranscriptCacheRepository:
             }
             for s in video.transcript_segments
         ]
-        values = {
+        values: dict[str, object] = {
             "status": status,
             "failure_category": None,
             "extraction_provider": video.extraction_provider,
@@ -135,12 +135,13 @@ class TranscriptCacheRepository:
         author: str | None = None,
         thumbnail_url: str | None = None,
         extractor_version: str = "1",
+        status: str = "unavailable",
     ) -> None:
         if self._disabled:
             return
         values: dict[str, object] = {
-            "status": "unavailable",
-            "failure_category": failure_category,
+            "status": status[:16],
+            "failure_category": failure_category[:32],
             "extraction_provider": None,
             "transcript_language": None,
             "title": title[:300] if title else None,
@@ -160,6 +161,35 @@ class TranscriptCacheRepository:
             "expires_at": _as_utc(expires_at),
         }
         self._upsert_row(video_id, requested_language, values)
+
+    def upsert_temporary_failure(
+        self,
+        video_id: str,
+        *,
+        requested_language: str,
+        failure_category: str,
+        error_code: str,
+        expires_at: datetime,
+        provider_outcomes: dict[str, dict[str, object]],
+        title: str | None = None,
+        author: str | None = None,
+        thumbnail_url: str | None = None,
+        extractor_version: str = "1",
+    ) -> None:
+        """Persist a short-TTL temporary failure row (status='temp_failed')."""
+        self.upsert_negative(
+            video_id,
+            requested_language=requested_language,
+            failure_category=failure_category,
+            error_code=error_code,
+            expires_at=expires_at,
+            provider_outcomes=provider_outcomes,
+            title=title,
+            author=author,
+            thumbnail_url=thumbnail_url,
+            extractor_version=extractor_version,
+            status="temp_failed",
+        )
 
     def _upsert_row(self, video_id: str, language: str, values: dict[str, object]) -> None:
         try:
@@ -231,8 +261,8 @@ def cache_row_to_extracted(row: YouTubeTranscriptCache) -> ExtractedVideo:
             else None
         ),
         reasons=(
-            [str(r) for r in (q_raw.get("reasons") or [])]
-            if isinstance(q_raw.get("reasons"), list)
+            [str(r) for r in raw_reasons]
+            if isinstance((raw_reasons := q_raw.get("reasons")), list)
             else []
         ),
     )

@@ -105,16 +105,25 @@ class _FakeCoordinator(ValkeyCoordinator):
     async def release_lock(self, key: str, token: str | None) -> None:
         self.locked_keys.discard(key)
 
-    async def is_provider_in_cooldown(self, provider: str) -> bool:
+    async def get_provider_cooldown_reason(self, provider: str) -> str | None:
         exp = self.cooldowns.get(provider)
         if exp is None:
-            return False
+            return None
         if exp <= datetime.now(UTC):
             del self.cooldowns[provider]
-            return False
-        return True
+            return None
+        return "rate_limited"
 
-    async def trip_rate_limit_cooldown(self, provider: str) -> int:
+    async def is_provider_in_cooldown(self, provider: str) -> bool:
+        return (await self.get_provider_cooldown_reason(provider)) is not None
+
+    async def trip_rate_limit_cooldown(
+        self,
+        provider: str,
+        *,
+        reason: str = "rate_limited",
+    ) -> int:
+        _ = reason
         self.cooldowns[provider] = datetime.now(UTC) + timedelta(minutes=15)
         return 900
 
@@ -278,7 +287,12 @@ async def test_single_provider_or_transient_failure_does_not_negative_cache(tmp_
 
     with pytest.raises(ExtractionError):
         await service.get_transcript(_SAMPLE_VIDEO_ID)
-    assert cache.get(_SAMPLE_VIDEO_ID, "en") is None
+    row = cache.get(_SAMPLE_VIDEO_ID, "en")
+    # Temporary infra failure cached only briefly as temp_failed, never permanent unavailable.
+    assert row is not None
+    assert row.status == "temp_failed"
+    assert row.status != "unavailable"
+    assert row.failure_category == "NETWORK_ERROR"
 
 
 @pytest.mark.asyncio
@@ -431,9 +445,9 @@ async def test_rate_limit_cooldown_skips_provider_then_allows_retry_after_expiry
         await service.get_transcript("abcdefghijk")
     assert len(s1.calls) == 1
 
-    # After cooldown expires, s1 is retried and succeeds.
+    # After cooldown expires, s1 is retried and succeeds (bypass 3m temp_failed cache).
     coord.cooldowns["youtubei_js"] = datetime.now(UTC) - timedelta(seconds=1)
-    res = await service.get_transcript(_SAMPLE_VIDEO_ID)
+    res = await service.get_transcript(_SAMPLE_VIDEO_ID, force_refresh=True)
     assert res.extraction_provider == "youtubei_js"
     assert len(s1.calls) == 2
 

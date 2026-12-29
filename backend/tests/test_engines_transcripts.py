@@ -103,7 +103,7 @@ def test_compute_transcript_hash_normalizes_whitespace() -> None:
 
 @pytest.mark.asyncio
 async def test_unofficial_provider_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("ENABLE_UNOFFICIAL_TRANSCRIPTS", raising=False)
+    monkeypatch.setenv("ENABLE_UNOFFICIAL_TRANSCRIPTS", "false")
     provider = UnofficialTranscriptProvider()
     with pytest.raises(ClearDisabledError) as exc_info:
         await provider.fetch("dQw4w9WgXcQ")

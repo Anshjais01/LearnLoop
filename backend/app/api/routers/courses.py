@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.api.routers.jobs import sanitize_public_checkpoint
 from app.core.config import Settings, get_settings
 from app.core.db import get_db
 from app.core.errors import AppError, ConflictError, NotFoundError, ValidationError
@@ -188,7 +189,16 @@ def _store_transcript(
         video.duration_seconds = int(parsed.duration_seconds)
         course.total_duration_seconds = max(course.total_duration_seconds, video.duration_seconds)
 
-    job = ProcessingJobRepository(db).add(
+    job_repo = ProcessingJobRepository(db)
+    prev_job = job_repo.get_latest_for_course(user_id, course.id)
+    preserved_cp: dict[str, object] = {}
+    if prev_job is not None and isinstance(prev_job.checkpoint_data, dict):
+        if "study_weekdays" in prev_job.checkpoint_data:
+            preserved_cp["study_weekdays"] = prev_job.checkpoint_data["study_weekdays"]
+        if "start_time_seconds" in prev_job.checkpoint_data:
+            preserved_cp["start_time_seconds"] = prev_job.checkpoint_data["start_time_seconds"]
+
+    job = job_repo.add(
         ProcessingJob(
             user_id=user_id,
             course_id=course.id,
@@ -196,6 +206,7 @@ def _store_transcript(
             status=JobStatus.QUEUED,
             progress_pct=0,
             message="Transcript uploaded; queued for curriculum generation.",
+            checkpoint_data=preserved_cp or None,
         )
     )
     course.status = CourseStatus.PENDING
@@ -506,7 +517,7 @@ async def create_course(
                 stage=JobStage.QUEUED,
                 status=JobStatus.QUEUED,
                 progress_pct=0,
-                message="Queued for automatic Gemini video analysis.",
+                message="Queued for transcript extraction and lesson generation.",
                 checkpoint_data={
                     "analysis_mode": "gemini_video",
                     "daily_target_minutes": payload.daily_target_minutes,
@@ -609,12 +620,17 @@ def get_course_detail(
     latest_start = (
         int(str(raw_latest_start)) if isinstance(raw_latest_start, (int, float)) else 0
     )
+    jobs_out: list[dict[str, object]] = []
+    for j in jobs:
+        j_data = ProcessingJobRead.model_validate(j).model_dump(mode="json")
+        j_data["checkpoint"] = sanitize_public_checkpoint(j.checkpoint_data)
+        jobs_out.append(j_data)
     return {
         **CourseRead.model_validate(course).model_dump(mode="json"),
         "start_time_seconds": latest_start,
         "videos": videos_out,
         "topics": topics_out,
-        "jobs": [ProcessingJobRead.model_validate(j).model_dump(mode="json") for j in jobs],
+        "jobs": jobs_out,
     }
 
 

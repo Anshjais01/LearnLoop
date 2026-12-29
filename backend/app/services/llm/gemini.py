@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import random
@@ -40,8 +41,35 @@ _BLOCKED_FINISH_REASONS = frozenset(
         "IMAGE_SAFETY",
     }
 )
-_TRANSIENT_CODES = frozenset({"llm_high_demand", "llm_rate_limited"})
-_RETRY_AFTER_RE = re.compile(r"retry in\s+(\d+(?:\.\d+)?)s", re.IGNORECASE)
+_RETRYABLE_CODES = frozenset({"llm_high_demand", "llm_rate_limited", "llm_token_quota_exceeded"})
+_RETRY_AFTER_RE = re.compile(
+    r"(?:retry\s+(?:in|after)\s+|\"retryDelay\"\s*:\s*\"?)(\d+(?:\.\d+)?)\s*s\b",
+    re.IGNORECASE,
+)
+_DURATION_SECONDS_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*s?$", re.IGNORECASE)
+_DAILY_QUOTA_RE = re.compile(
+    r"(per\s*day|requests?\s+per\s+day|perday|\brpd\b|daily|generaterequestsperday|"
+    r"limit[\"':=\s]+0\b)",
+    re.IGNORECASE,
+)
+_TOKEN_QUOTA_RE = re.compile(
+    r"(tokens?\s*per\s*minute|tokensperminute|input[_\s-]*tokens?|\btpm\b)",
+    re.IGNORECASE,
+)
+_RPM_QUOTA_RE = re.compile(
+    r"(requests?\s*per\s*minute|per\s*minute|perminute|\brpm\b)",
+    re.IGNORECASE,
+)
+_REGION_UNSUPPORTED_MARKERS = (
+    "user location is not supported",
+    "location is not supported",
+    "not available in your country",
+    "not available in your region",
+    "region is not supported",
+    "country is not supported",
+    "unsupported location",
+    "unsupported region",
+)
 
 
 def _extract_retry_after_seconds(message: str) -> float | None:
@@ -52,6 +80,102 @@ def _extract_retry_after_seconds(message: str) -> float | None:
         return float(match.group(1))
     except ValueError:
         return None
+
+
+def _parse_structured_quota_details(
+    details: Any,
+) -> tuple[list[str], list[str], list[str], float | None]:
+    """Extract (quota_ids, quota_metrics, quota_values, retry_delay_s) from Google API details."""
+    items: list[Any] = []
+    if isinstance(details, dict):
+        err_obj = details.get("error")
+        if isinstance(err_obj, dict) and isinstance(err_obj.get("details"), list):
+            items = err_obj["details"]
+        elif isinstance(details.get("details"), list):
+            items = details["details"]
+    elif isinstance(details, list):
+        items = details
+
+    quota_ids: list[str] = []
+    quota_metrics: list[str] = []
+    quota_values: list[str] = []
+    retry_delay_s: float | None = None
+
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        type_url = str(entry.get("@type") or "").lower()
+        if "quotafailure" in type_url or "violations" in entry:
+            violations = entry.get("violations")
+            if isinstance(violations, list):
+                for v in violations:
+                    if not isinstance(v, dict):
+                        continue
+                    qid = v.get("quotaId") or v.get("quota_id")
+                    qmetric = v.get("quotaMetric") or v.get("quota_metric")
+                    qval = v.get("quotaValue") if "quotaValue" in v else v.get("quota_value")
+                    if qid is not None:
+                        quota_ids.append(str(qid))
+                    if qmetric is not None:
+                        quota_metrics.append(str(qmetric))
+                    if qval is not None:
+                        quota_values.append(str(qval).strip())
+        if "retryinfo" in type_url or "retryDelay" in entry or "retry_delay" in entry:
+            raw_delay = entry.get("retryDelay") or entry.get("retry_delay")
+            if isinstance(raw_delay, (int, float)):
+                retry_delay_s = float(raw_delay)
+            elif isinstance(raw_delay, str):
+                m = _DURATION_SECONDS_RE.match(raw_delay.strip())
+                if m:
+                    with contextlib.suppress(ValueError):
+                        retry_delay_s = float(m.group(1))
+
+    return quota_ids, quota_metrics, quota_values, retry_delay_s
+
+
+def _classify_429_quota(message: str, details: Any = None) -> tuple[str, str, float | None]:
+    """Classify a Gemini 429/RESOURCE_EXHAUSTED error into (code, quota_scope, retry_after).
+
+    Uses explicit structured Google QuotaFailure/RetryInfo evidence first, then message text.
+    Ambiguous 429 responses default conservatively to quota_scope='unknown' (never 'rpd').
+    """
+    quota_ids, quota_metrics, quota_values, struct_retry = _parse_structured_quota_details(details)
+    retry_after = (
+        struct_retry if struct_retry is not None else _extract_retry_after_seconds(message)
+    )
+
+    id_blob = " ".join(quota_ids).lower()
+    metric_blob = " ".join(quota_metrics).lower()
+    combined_struct = f"{id_blob} {metric_blob}"
+
+    # 1. Explicit RPD / zero-quota evidence (takes precedence over short RetryInfo delays).
+    if (
+        "perday" in combined_struct
+        or "daily" in combined_struct
+        or "0" in quota_values
+        or _DAILY_QUOTA_RE.search(message)
+    ):
+        return "llm_daily_quota_exceeded", "rpd", retry_after
+
+    # 2. Explicit TPM evidence.
+    if (
+        "tokensperminute" in combined_struct
+        or "tokens_per_minute" in combined_struct
+        or "input_token" in combined_struct
+        or _TOKEN_QUOTA_RE.search(message)
+    ):
+        return "llm_token_quota_exceeded", "tpm", retry_after
+
+    # 3. Explicit RPM evidence.
+    if (
+        "perminute" in combined_struct
+        or "requests_per_minute" in combined_struct
+        or _RPM_QUOTA_RE.search(message)
+    ):
+        return "llm_rate_limited", "rpm", retry_after
+
+    # 4. Conservative fallback when no explicit quota metric/window evidence is present.
+    return "llm_rate_limited", "unknown", retry_after
 
 
 def _sanitize_error_text(text: str, secret: str) -> str:
@@ -104,8 +228,19 @@ def _check_blocked_response(response: Any, *, schema_name: str | None = None) ->
     return finish_reason
 
 
-def _make_error(message: str, code: str, http_status: int) -> LLMProviderError:
-    err = LLMProviderError(message)
+def _make_error(
+    message: str,
+    code: str,
+    http_status: int,
+    *,
+    retry_after_seconds: float | None = None,
+    quota_scope: str | None = None,
+) -> LLMProviderError:
+    err = LLMProviderError(
+        message,
+        retry_after_seconds=retry_after_seconds,
+        quota_scope=quota_scope,
+    )
     err.code = code
     err.http_status = http_status
     return err
@@ -132,23 +267,54 @@ def _map_gemini_error(exc: Exception, secret: str, *, is_video: bool = False) ->
         raw_msg = _sanitize_error_text(str(getattr(exc, "message", "") or exc), secret)
         lower_msg = raw_msg.lower()
 
-        if status_code == 503 or raw_status == "UNAVAILABLE":
+        if status_code in (500, 503) or raw_status == "UNAVAILABLE":
             return _make_error(
-                f"Gemini is temporarily busy (HTTP 503): {raw_msg}", "llm_high_demand", 503
+                f"Gemini is temporarily busy (HTTP {status_code or 503}): {raw_msg}",
+                "llm_high_demand",
+                503,
             )
         if status_code == 429 or raw_status == "RESOURCE_EXHAUSTED":
+            q_code, q_scope, retry_after = _classify_429_quota(
+                raw_msg,
+                details=getattr(exc, "details", None),
+            )
+            label = {
+                "rpd": "daily quota exhausted",
+                "tpm": "token-per-minute quota exhausted",
+                "rpm": "rate limit reached",
+            }.get(q_scope, "rate limit or quota exceeded")
             return _make_error(
-                f"Gemini rate limit or quota exceeded: {raw_msg}", "llm_rate_limited", 429
+                f"Gemini {label}: {raw_msg}",
+                q_code,
+                429,
+                retry_after_seconds=retry_after,
+                quota_scope=q_scope,
             )
         if status_code in (408, 504) or raw_status == "DEADLINE_EXCEEDED":
             return _make_error(f"Gemini request timed out: {raw_msg}", "llm_timeout", 504)
+        is_region_unsupported = any(
+            marker in lower_msg for marker in _REGION_UNSUPPORTED_MARKERS
+        )
+        if is_video and is_region_unsupported:
+            return _make_error(
+                f"Gemini video analysis is not supported in this server location: {raw_msg}",
+                "llm_video_region_unsupported",
+                422,
+            )
         if is_video and (
-            status_code in (400, 422) or raw_status in ("INVALID_ARGUMENT", "FAILED_PRECONDITION")
+            raw_status == "INVALID_ARGUMENT"
+            or (status_code in (400, 422) and raw_status != "FAILED_PRECONDITION")
         ):
             return _make_error(
                 f"Gemini could not analyze this video URL: {raw_msg}",
                 "llm_video_unsupported",
                 422,
+            )
+        if status_code in (400, 422) or raw_status in ("INVALID_ARGUMENT", "FAILED_PRECONDITION"):
+            return _make_error(
+                f"Gemini invalid request (HTTP {status_code or 400}): {raw_msg}",
+                "llm_invalid_request",
+                400,
             )
         if is_video and (
             status_code == 403
@@ -243,7 +409,7 @@ class GeminiLLMProvider(LLMProvider):
         model: str | None = None,
         timeout_seconds: float = 60.0,
         video_timeout_seconds: float = 180.0,
-        max_transient_retries: int = 3,
+        max_transient_retries: int = 2,
         retry_base_delay: float = 1.5,
         sleep_fn: SleepFn | None = None,
         client: Any | None = None,
@@ -332,28 +498,30 @@ class GeminiLLMProvider(LLMProvider):
                         "llm_timeout",
                         504,
                     )
-                if mapped.code in _TRANSIENT_CODES:
-                    max_retries = (
-                        max(self._max_transient_retries, 6)
-                        if mapped.code == "llm_rate_limited"
-                        else self._max_transient_retries
-                    )
+                if mapped.code in _RETRYABLE_CODES:
+                    retry_after = mapped.retry_after_seconds
+                    # Fail fast when provider asks to wait longer than 60s so fallback triggers.
+                    if retry_after is not None and retry_after > 60.0:
+                        logger.warning(
+                            "Gemini requested %.1fs retry wait (%s); failing fast for fallback.",
+                            retry_after,
+                            mapped.code,
+                        )
+                        raise mapped from exc
+                    max_retries = min(self._max_transient_retries, 3)
                     if attempt < max_retries:
                         backoff = self._retry_base_delay * (2**attempt)
-                        retry_after = (
-                            _extract_retry_after_seconds(mapped.message)
-                            if mapped.code == "llm_rate_limited"
-                            else None
-                        )
                         if retry_after is not None:
-                            wait_s = min(max(retry_after + 1.5, 1.0), 65.0)
+                            wait_s = min(max(retry_after + 0.5, 0.5), 60.0)
                         else:
                             jitter = random.uniform(0.0, backoff * 0.25) if backoff > 0 else 0.0
-                            wait_s = min(backoff + jitter, 60.0)
+                            wait_s = min(backoff + jitter, 30.0)
                         attempt += 1
                         logger.warning(
-                            "Gemini transient error (%s) on attempt %d/%d; retrying in %.1fs",
+                            "Gemini transient error (%s, scope=%s) on attempt %d/%d; "
+                            "retrying in %.1fs",
                             mapped.code,
+                            mapped.quota_scope or "transient",
                             attempt,
                             max_retries,
                             wait_s,

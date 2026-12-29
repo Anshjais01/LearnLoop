@@ -71,10 +71,17 @@ class Settings(BaseSettings):
     byok_rotation_reminder_days: int = Field(default=90, ge=1, le=3650)
 
     enable_unofficial_transcripts: bool = False
+    enable_node_transcript_extractor: bool = True
+    enable_python_transcript_extractor: bool = True
     inline_job_execution: bool = True
     node_binary: str = "node"
     transcript_extractor_dir: str | None = None
     transcript_extractor_timeout_seconds: float = Field(default=45.0, ge=5.0, le=300.0)
+    transcript_python_timeout_seconds: float = Field(default=30.0, ge=5.0, le=180.0)
+    transcript_max_concurrency: int = Field(default=4, ge=1, le=32)
+    enable_gemini_video_fallback: bool = True
+    gemini_video_region_cooldown_seconds: int = Field(default=3600, ge=60, le=86400)
+    external_transcript_provider: Literal["none"] = "none"
     transcript_min_words: int = Field(default=30, ge=1, le=5000)
     transcript_max_duplicate_ratio: float = Field(default=0.5, ge=0.0, le=1.0)
     transcript_min_valid_timestamp_ratio: float = Field(default=0.9, ge=0.0, le=1.0)

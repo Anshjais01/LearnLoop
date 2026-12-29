@@ -36,6 +36,8 @@ vi.mock('@/hooks', async () => {
     useCreateCourse: () => ({ mutateAsync: mockCreateMutateAsync, isPending: false }),
     useJobProgress: () => mockLiveJob,
     useRetryJob: () => ({ mutate: mockRetryMutate, isPending: false }),
+    usePasteTranscript: () => ({ mutateAsync: vi.fn(), isPending: false }),
+    useUploadTranscriptFile: () => ({ mutateAsync: vi.fn(), isPending: false }),
   };
 });
 

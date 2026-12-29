@@ -391,7 +391,7 @@ async def test_non_gemini_provider_works_with_transcript_and_fails_without(
     done2 = await run_job(j2, session_factory=f2, llm_factory=lambda: groq_llm2)  # type: ignore[arg-type,return-value]
     assert done2 is not None and done2.status == JobStatus.COMPLETED
 
-    # Case 3: no transcript -> exact same llm_video_provider_required error as before.
+    # Case 3: no transcript & extraction failed -> preserves real extraction error code.
     f3, _u3, _c3, j3, _v3 = _seed_course(tmp_path, ["groq0000003"])
     ex_fail = _FakeExtractor(
         {"groq0000003": ExtractionError("captions_unavailable", "No captions")}
@@ -402,7 +402,8 @@ async def test_non_gemini_provider_works_with_transcript_and_fails_without(
     )
     done3 = await run_job(j3, session_factory=f3, llm_factory=lambda: _FakeGroqLikeWrapper())  # type: ignore[arg-type,return-value]
     assert done3 is not None and done3.status == JobStatus.FAILED
-    assert done3.error_code == "llm_video_provider_required"
+    assert done3.error_code == "captions_unavailable"
+    assert "No usable transcript was available" not in (done3.error_detail or "")
 
 
 @pytest.mark.asyncio

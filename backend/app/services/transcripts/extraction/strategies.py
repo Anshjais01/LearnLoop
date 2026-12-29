@@ -3,20 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextlib
+import inspect
 import logging
+import threading
+from collections.abc import Mapping
 from typing import Protocol
 
 import httpx
 
-from app.services.transcripts.extraction.errors import ExtractionError
+from app.services.transcripts.extraction.errors import KNOWN_ERROR_CODES, ExtractionError
 from app.services.transcripts.extraction.models import (
     ExtractedSegment,
     ExtractedVideo,
+    TranscriptStatus,
     VideoMetadataLite,
 )
 from app.services.transcripts.extraction.node_runner import NodeExtractorRunner
-from app.services.transcripts.provider import TranscriptError
-from app.services.transcripts.unofficial import _fetch_via_youtube_transcript_api
+from app.services.transcripts.provider import TranscriptData, TranscriptError
+from app.services.transcripts.unofficial import (
+    _build_timeout_session,
+    _fetch_via_youtube_transcript_api,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +40,20 @@ class ExtractionStrategy(Protocol):
     async def extract(self, video_id: str, language: str = "en") -> ExtractedVideo: ...
 
 
+class ExternalTranscriptStrategy(Protocol):
+    """Extension hook for future external transcript providers (disabled by default)."""
+
+    name: str
+
+    async def extract(
+        self,
+        video_id: str,
+        language: str = "en",
+        *,
+        timeout_seconds: float | None = None,
+    ) -> ExtractedVideo: ...
+
+
 class YoutubeiJsStrategy:
     """Primary strategy using youtubei.js via isolated Node subprocess."""
 
@@ -39,11 +62,18 @@ class YoutubeiJsStrategy:
     def __init__(self, runner: NodeExtractorRunner) -> None:
         self._runner = runner
 
-    async def extract(self, video_id: str, language: str = "en") -> ExtractedVideo:
+    async def extract(
+        self,
+        video_id: str,
+        language: str = "en",
+        *,
+        timeout_seconds: float | None = None,
+    ) -> ExtractedVideo:
         data = await self._runner.run(
             video_id=video_id,
             strategy="youtubei",
             language=language,
+            timeout_seconds=timeout_seconds,
         )
         segments = [
             ExtractedSegment(
@@ -66,6 +96,7 @@ class YoutubeiJsStrategy:
             extraction_provider=self.name,
             language=str(data.get("language") or language),
             transcript_available=bool(segments),
+            status=TranscriptStatus.TRANSCRIPT_AVAILABLE,
         )
 
 
@@ -77,11 +108,18 @@ class YoutubeTranscriptStrategy:
     def __init__(self, runner: NodeExtractorRunner) -> None:
         self._runner = runner
 
-    async def extract(self, video_id: str, language: str = "en") -> ExtractedVideo:
+    async def extract(
+        self,
+        video_id: str,
+        language: str = "en",
+        *,
+        timeout_seconds: float | None = None,
+    ) -> ExtractedVideo:
         data = await self._runner.run(
             video_id=video_id,
             strategy="youtube_transcript",
             language=language,
+            timeout_seconds=timeout_seconds,
         )
         segments = [
             ExtractedSegment(
@@ -104,41 +142,147 @@ class YoutubeTranscriptStrategy:
             extraction_provider=self.name,
             language=str(data.get("language") or language),
             transcript_available=bool(segments),
+            status=TranscriptStatus.TRANSCRIPT_AVAILABLE,
         )
 
 
 class PythonTranscriptApiStrategy:
-    """Third strategy wrapping the existing Python youtube-transcript-api adapter."""
+    """Third strategy wrapping Python youtube-transcript-api with strict timeout/concurrency."""
 
     name = "youtube_transcript_api"
 
-    async def extract(self, video_id: str, language: str = "en") -> ExtractedVideo:
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 30.0,
+        max_concurrency: int = 4,
+    ) -> None:
+        self._timeout_seconds = max(1.0, float(timeout_seconds))
+        self._max_concurrency = max(1, int(max_concurrency))
+        self._semaphore = threading.BoundedSemaphore(self._max_concurrency)
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self._max_concurrency,
+            thread_name_prefix="yt-tx-py",
+        )
+
+    @staticmethod
+    def _call_adapter(
+        video_id: str,
+        language: str,
+        *,
+        session: object | None,
+        timeout_seconds: float,
+    ) -> TranscriptData:
+        fn = _fetch_via_youtube_transcript_api
+        params: Mapping[str, inspect.Parameter]
         try:
-            tx = await asyncio.to_thread(_fetch_via_youtube_transcript_api, video_id, language)
-        except TranscriptError as exc:
-            msg_lower = (exc.message or "").lower()
-            if "not installed" in msg_lower or "does not expose" in msg_lower:
-                code = "extractor_unavailable"
-            elif "empty" in msg_lower:
-                code = "transcript_empty"
-            elif "too many requests" in msg_lower or "429" in msg_lower:
-                code = "rate_limited"
-            elif "ip" in msg_lower and "block" in msg_lower:
-                code = "bot_check"
-            elif "private" in msg_lower or "unavailable" in msg_lower:
-                code = "video_unavailable"
-            elif "age" in msg_lower:
-                code = "age_restricted"
-            elif "region" in msg_lower or "country" in msg_lower:
-                code = "region_restricted"
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        kwargs: dict[str, object] = {}
+        if "http_client" in params:
+            kwargs["http_client"] = session
+        if "timeout_seconds" in params:
+            kwargs["timeout_seconds"] = timeout_seconds
+        return fn(video_id, language, **kwargs)  # type: ignore[arg-type]
+
+    async def extract(
+        self,
+        video_id: str,
+        language: str = "en",
+        *,
+        timeout_seconds: float | None = None,
+    ) -> ExtractedVideo:
+        # Fail fast when all bounded worker slots are occupied.
+        if not self._semaphore.acquire(blocking=False):
+            raise ExtractionError(
+                "provider_unavailable",
+                "Python transcript extractor is at concurrency capacity.",
+                retryable=True,
+                permanent=False,
+            )
+
+        effective_timeout = (
+            min(max(1.0, float(timeout_seconds)), self._timeout_seconds)
+            if timeout_seconds is not None
+            else self._timeout_seconds
+        )
+        session = _build_timeout_session(effective_timeout)
+        loop = asyncio.get_running_loop()
+        result_future: asyncio.Future[TranscriptData] = loop.create_future()
+
+        def _resolve_success(value: TranscriptData) -> None:
+            if not result_future.done():
+                result_future.set_result(value)
+
+        def _resolve_error(exc: BaseException) -> None:
+            if not result_future.done():
+                result_future.set_exception(exc)
+
+        def _worker() -> None:
+            try:
+                data = self._call_adapter(
+                    video_id,
+                    language,
+                    session=session,
+                    timeout_seconds=effective_timeout,
+                )
+            except BaseException as exc:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_resolve_error, exc)
             else:
-                code = "captions_unavailable"
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_resolve_success, data)
+            finally:
+                if session is not None:
+                    with contextlib.suppress(Exception):
+                        session.close()
+                # Released ONLY by the worker thread after exit — never on caller TimeoutError!
+                self._semaphore.release()
+
+        try:
+            self._executor.submit(_worker)
+        except Exception as exc:
+            if session is not None:
+                with contextlib.suppress(Exception):
+                    session.close()
+            self._semaphore.release()
+            raise ExtractionError(
+                "provider_unavailable",
+                f"Python transcript extractor failed to schedule work: {type(exc).__name__}",
+                retryable=True,
+                permanent=False,
+            ) from exc
+
+        try:
+            tx = await asyncio.wait_for(result_future, timeout=effective_timeout)
+        except TimeoutError as exc:
+            if session is not None:
+                with contextlib.suppress(Exception):
+                    session.close()
+            raise ExtractionError(
+                "timeout",
+                f"Python transcript extractor timed out after {effective_timeout:.0f}s.",
+                retryable=True,
+                permanent=False,
+            ) from exc
+        except asyncio.CancelledError:
+            if session is not None:
+                with contextlib.suppress(Exception):
+                    session.close()
+            raise
+        except TranscriptError as exc:
+            raw_code = getattr(exc, "code", None)
+            code = raw_code if isinstance(raw_code, str) and raw_code in KNOWN_ERROR_CODES else (
+                "provider_unavailable"
+            )
             raise ExtractionError(code, exc.message) from exc
         except Exception as exc:
             raise ExtractionError(
-                "network_error",
+                "provider_unavailable",
                 f"Python transcript extractor failed: {type(exc).__name__}",
                 retryable=True,
+                permanent=False,
             ) from exc
 
         segments: list[ExtractedSegment] = []
@@ -160,6 +304,7 @@ class PythonTranscriptApiStrategy:
             extraction_provider=self.name,
             language=tx.language or language,
             transcript_available=bool(segments),
+            status=TranscriptStatus.TRANSCRIPT_AVAILABLE,
         )
 
 

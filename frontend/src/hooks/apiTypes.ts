@@ -15,6 +15,27 @@ export type TranscriptSource =
   | 'upload_text'
   | 'manual_paste'
   | 'unofficial';
+export type TranscriptStatus =
+  | 'TRANSCRIPT_AVAILABLE'
+  | 'CAPTIONS_DISABLED'
+  | 'CAPTIONS_UNAVAILABLE'
+  | 'VIDEO_UNAVAILABLE'
+  | 'GEO_RESTRICTED'
+  | 'BOT_CHECK'
+  | 'IP_BLOCKED'
+  | 'PROVIDER_UNAVAILABLE'
+  | 'RATE_LIMITED'
+  | 'NETWORK_ERROR'
+  | 'UNSUPPORTED_VIDEO';
+export interface TranscriptExtractionInfo {
+  code?: string;
+  status?: TranscriptStatus | string;
+  category?: string;
+  message?: string;
+  user_message?: string;
+  providers_tried?: string[];
+  routed_to?: string;
+}
 export type ScheduleStatus = 'active' | 'superseded' | 'completed';
 export type ScheduleDayStatus = 'pending' | 'in_progress' | 'completed' | 'skipped';
 export type ScheduleItemType = 'topic' | 'subtopic_part' | 'lesson' | 'review';
@@ -174,6 +195,37 @@ export interface CourseDTO {
   updated_at: string;
 }
 
+export interface JobProviderEventDTO {
+  from_provider?: string;
+  to_provider?: string;
+  reason?: string;
+  message?: string;
+  at?: string;
+}
+
+export interface JobCheckpointDTO extends Record<string, unknown> {
+  analysis_mode?: string;
+  start_time_seconds?: number;
+  playlist_total_count?: number;
+  playlist_completed_count?: number;
+  completed_video_ids?: string[];
+  playlist_order?: string[];
+  active_provider?: string | null;
+  provider_used?: string | null;
+  model_used?: string | null;
+  used_fallback?: boolean;
+  current_topic_index?: number;
+  current_lesson_index?: number;
+  completed_topics?: string[];
+  completed_lessons?: string[];
+  pending_units?: string[];
+  provider_by_unit?: Record<string, string>;
+  provider_events?: JobProviderEventDTO[];
+  last_failure_reason?: string | null;
+  last_successful_checkpoint?: string | null;
+  transcript_extraction?: Record<string, TranscriptExtractionInfo>;
+}
+
 export interface ProcessingJobDTO {
   id: string;
   user_id: string;
@@ -186,7 +238,7 @@ export interface ProcessingJobDTO {
   error_detail: string | null;
   attempts: number;
   cache_key: string | null;
-  checkpoint?: Record<string, unknown> | null;
+  checkpoint?: JobCheckpointDTO | null;
   started_at: string | null;
   completed_at: string | null;
   created_at: string;
