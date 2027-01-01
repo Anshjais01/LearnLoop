@@ -202,7 +202,8 @@ export function useYouTubePlayer({
       const muted = p.isMuted?.() ?? false;
       const rate = p.getPlaybackRate?.() ?? 1;
       const visible = document.visibilityState === 'visible';
-      setCurrentTime(t);
+      const wholeSec = Math.floor(t);
+      setCurrentTime((prev) => (prev === wholeSec ? prev : wholeSec));
 
       onTickRef.current?.({
         currentTime: t,

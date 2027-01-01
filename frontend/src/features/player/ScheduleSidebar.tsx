@@ -1,10 +1,11 @@
+import { memo } from 'react';
 import { Link } from 'react-router-dom';
 import { Check } from 'lucide-react';
 import type { StudyScheduleDTO, TopicDTO } from '@/hooks';
 import { formatDuration } from '@/lib/time';
 import { cn } from '@/lib/cn';
 
-export function ScheduleSidebar({
+export const ScheduleSidebar = memo(function ScheduleSidebar({
   courseId,
   activeLessonId,
   schedule,
@@ -128,4 +129,4 @@ export function ScheduleSidebar({
       ))}
     </div>
   );
-}
+});

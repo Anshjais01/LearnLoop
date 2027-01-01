@@ -22,11 +22,13 @@ from app.core.crypto import (
 )
 from app.core.db import get_sessionmaker
 from app.core.errors import AppError, ValidationError
+from app.core.valkey import ValkeyCoordinator
 from app.models.byok import AIUsageLog, UserAIConfig, UserNotification, UserProviderCredential
 from app.models.enums import CredentialType, UsageStatus, ValidationStatus
 from app.providers.base import BaseBYOKLLMProvider, ModelInfo, ProviderValidationResult
 from app.providers.factory import (
     FallbackBYOKLLMProvider,
+    ProviderSwitchCallback,
     create_byok_llm_provider,
 )
 from app.providers.registry import get_provider_spec, validate_custom_base_url
@@ -675,6 +677,7 @@ class BYOKService:
         operation: str = "generation",
         timeout_seconds: float = 90.0,
         session_factory: sessionmaker[Session] | None = None,
+        on_provider_switch: ProviderSwitchCallback | None = None,
     ) -> FallbackBYOKLLMProvider:
         cfg = self.configs.get_for_user(user_id)
         if cfg is None or cfg.primary_provider_id is None:
@@ -767,10 +770,15 @@ class BYOKService:
                 credential_id=resolved_cred_id,
             )
 
+        cooldown_scope = f"{user_id}:{primary_cred.provider}:{primary_llm.model_name}"
+        coordinator = ValkeyCoordinator(self.settings.redis_url)
         return FallbackBYOKLLMProvider(
             primary_llm,
             backup=backup_llm,
             fallback_enabled=cfg.fallback_enabled,
             operation=operation,
             usage_recorder=_record,
+            coordinator=coordinator,
+            cooldown_scope=cooldown_scope,
+            on_provider_switch=on_provider_switch,
         )

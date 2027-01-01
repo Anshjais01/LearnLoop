@@ -402,7 +402,7 @@ export function ApiProvidersPage() {
 
             <BYOKKeySection
               title="C. Backup AI Provider"
-              subtitle="Optional. Used automatically only for eligible transient errors (timeout, high demand, connection issues) when fallback is enabled. Never silently switches on invalid keys or billing exhaustion."
+              subtitle="Optional. Automatically takes over from the exact saved checkpoint when your primary provider hits quota limits (RPM, TPM, daily), overload, timeouts, or auth errors with fallback enabled."
               badge="Optional · Default: Groq"
               providers={llmProviders}
               selectedProvider={backupProvider}
@@ -437,7 +437,7 @@ export function ApiProvidersPage() {
                   <span className="min-w-0">
                     <span className="font-medium text-ink block">Enable automatic fallback</span>
                     <span className="text-[12px] text-ink-muted block">
-                      Switch to backup provider on transient overload or timeout errors.
+                      Switch to backup provider on quota limits, overload, timeouts, or auth errors and resume from the last checkpoint.
                     </span>
                   </span>
                   <input

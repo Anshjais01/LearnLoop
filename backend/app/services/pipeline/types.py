@@ -130,6 +130,8 @@ class PipelineCheckpoint(BaseModel):
     transcript_hash: str
     prompt_version: str
     model: str
+    course_id: str | None = None
+    job_id: str | None = None
     current_stage: PipelineStage = "segmenting"
     completed_stages: list[PipelineStage] = Field(default_factory=list)
     chunk_count: int = 0
@@ -138,6 +140,17 @@ class PipelineCheckpoint(BaseModel):
     validation: ValidationResult | None = None
     notes_by_topic: dict[str, LessonNote] = Field(default_factory=dict)
     quizzes_by_topic: dict[str, LessonQuiz] = Field(default_factory=dict)
+    current_topic_index: int = 0
+    current_lesson_index: int = 0
+    completed_topics: list[str] = Field(default_factory=list)
+    completed_lessons: list[str] = Field(default_factory=list)
+    pending_units: list[str] = Field(default_factory=list)
+    active_provider: str | None = None
+    provider_by_unit: dict[str, str] = Field(default_factory=dict)
+    last_successful_checkpoint: str | None = None
+    last_failure_reason: str | None = None
+    retry_count: int = 0
+    provider_events: list[dict[str, str]] = Field(default_factory=list)
     repair_attempts: int = 0
     input_tokens: int = 0
     output_tokens: int = 0

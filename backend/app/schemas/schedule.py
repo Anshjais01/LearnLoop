@@ -1,6 +1,7 @@
 """Study schedule, day, day item, and processing job schemas."""
 
 from datetime import date, datetime
+from typing import Any
 from uuid import UUID
 
 from pydantic import Field
@@ -86,3 +87,4 @@ class ProcessingJobRead(TimestampedSchema):
     cache_key: str | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    checkpoint: dict[str, Any] | None = None

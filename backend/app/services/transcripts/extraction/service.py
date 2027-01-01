@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import logging
 import random
 import re
 import time
-from collections.abc import Awaitable, Callable
+import weakref
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 from app.core.valkey import ValkeyCoordinator
@@ -17,12 +20,18 @@ from app.services.transcripts.extraction.cache_repository import (
 )
 from app.services.transcripts.extraction.errors import (
     ExtractionError,
+    classify_failure_category,
+    classify_status,
+    format_user_facing_extraction_error,
+    is_temporary_status,
+    select_dominant_failure,
     should_retry_same_provider,
     should_try_next_provider,
 )
 from app.services.transcripts.extraction.models import (
     ExtractedVideo,
     TranscriptQuality,
+    TranscriptStatus,
     VideoMetadataLite,
 )
 from app.services.transcripts.extraction.strategies import ExtractionStrategy, OEmbedClient
@@ -37,9 +46,10 @@ EXTRACTOR_VERSION = "1"
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 _NEG_TTL_VIDEO_PERMANENT = timedelta(hours=24)
-_NEG_TTL_RESTRICTED = timedelta(hours=24)
+_NEG_TTL_RESTRICTED = timedelta(hours=12)
 _NEG_TTL_NO_CAPTIONS = timedelta(hours=12)
 _NEG_TTL_INVALID_QUALITY = timedelta(hours=6)
+_TEMP_FAILURE_TTL = timedelta(minutes=3)
 _FORCE_REFRESH_MIN_AGE = timedelta(minutes=10)
 
 _MAX_SAME_PROVIDER_ATTEMPTS = 2
@@ -49,7 +59,44 @@ _LOCK_TTL_SECONDS = 150
 _LOCK_WAIT_POLL_SECONDS = 2.0
 _LOCK_WAIT_MAX_SECONDS = 60.0
 
+_MIN_BUDGET_REMAINING_SECONDS = 0.5
+
 SleepFn = Callable[[float], Awaitable[None]]
+
+
+class _RefCountedLock:
+    __slots__ = ("lock", "refs")
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.refs = 0
+
+
+_LOCAL_LOCK_REGISTRIES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, _RefCountedLock]
+] = weakref.WeakKeyDictionary()
+
+
+@contextlib.asynccontextmanager
+async def _acquire_shared_local_lock(key: str) -> AsyncIterator[None]:
+    """Process-shared ref-counted per-key asyncio lock that evicts idle entries on release."""
+    loop = asyncio.get_running_loop()
+    registry = _LOCAL_LOCK_REGISTRIES.get(loop)
+    if registry is None:
+        registry = {}
+        _LOCAL_LOCK_REGISTRIES[loop] = registry
+    entry = registry.get(key)
+    if entry is None:
+        entry = _RefCountedLock()
+        registry[key] = entry
+    entry.refs += 1
+    try:
+        async with entry.lock:
+            yield
+    finally:
+        entry.refs -= 1
+        if entry.refs <= 0 and registry.get(key) is entry:
+            registry.pop(key, None)
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -68,6 +115,23 @@ def _candidate_rank(candidate: tuple[ExtractedVideo, TranscriptQuality]) -> tupl
     return (q.coverage_ratio if q.coverage_ratio is not None else -1.0, q.word_count)
 
 
+def _strategy_accepts_timeout(strategy: ExtractionStrategy) -> bool:
+    try:
+        sig = inspect.signature(strategy.extract)
+    except (TypeError, ValueError):
+        return False
+    return "timeout_seconds" in sig.parameters
+
+
+def _parse_cached_status(failure_category: str | None, error_code: str | None) -> TranscriptStatus:
+    if failure_category:
+        try:
+            return TranscriptStatus(failure_category)
+        except ValueError:
+            pass
+    return classify_status(error_code or "provider_unavailable")
+
+
 class TranscriptExtractionService:
     """Runs cache -> Valkey lock -> strategies -> validate -> oEmbed metadata fallback."""
 
@@ -82,6 +146,7 @@ class TranscriptExtractionService:
         sleep_fn: SleepFn = asyncio.sleep,
         max_total_attempts: int = _MAX_TOTAL_ATTEMPTS,
         max_wall_seconds: float = _MAX_TOTAL_WALL_SECONDS,
+        provider_timeout_seconds: float | None = None,
         lock_wait_poll_seconds: float = _LOCK_WAIT_POLL_SECONDS,
         lock_wait_max_seconds: float = _LOCK_WAIT_MAX_SECONDS,
     ) -> None:
@@ -93,16 +158,13 @@ class TranscriptExtractionService:
         self._sleep = sleep_fn
         self._max_total_attempts = max(1, max_total_attempts)
         self._max_wall_seconds = max(1.0, max_wall_seconds)
+        self._provider_timeout_seconds = (
+            max(1.0, float(provider_timeout_seconds))
+            if provider_timeout_seconds is not None
+            else None
+        )
         self._lock_wait_poll_seconds = lock_wait_poll_seconds
         self._lock_wait_max_seconds = lock_wait_max_seconds
-        self._local_locks: dict[str, asyncio.Lock] = {}
-
-    def _get_local_lock(self, key: str) -> asyncio.Lock:
-        lock = self._local_locks.get(key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._local_locks[key] = lock
-        return lock
 
     def _check_cache(
         self,
@@ -143,17 +205,9 @@ class TranscriptExtractionService:
             )
             return validated
 
-        # Negative cache entry
+        # Expired negative or temporary cache entry.
         expires = _as_utc(row.expires_at)
         if expires is not None and expires <= now:
-            return None
-        updated_at = _as_utc(row.updated_at) or now
-        if force_refresh and (now - updated_at) >= _FORCE_REFRESH_MIN_AGE:
-            logger.info(
-                "Bypassing negative transcript cache due to force_refresh (video=%s, lang=%s)",
-                video_id,
-                language,
-            )
             return None
 
         meta = (
@@ -166,16 +220,55 @@ class TranscriptExtractionService:
             if (row.title or row.author or row.thumbnail_url)
             else None
         )
+        raw_outcomes = row.provider_outcomes if isinstance(row.provider_outcomes, dict) else {}
+        outcomes: dict[str, dict[str, object]] = {
+            str(k): v for k, v in raw_outcomes.items() if isinstance(v, dict)
+        }
+
+        # Temporary failure cache: bypassed immediately when force_refresh=True.
+        if row.status == "temp_failed":
+            if force_refresh:
+                logger.info(
+                    "Bypassing temp_failed transcript cache due to force_refresh "
+                    "(video=%s, lang=%s)",
+                    video_id,
+                    language,
+                )
+                return None
+            err_code = row.error_code or "provider_unavailable"
+            status = _parse_cached_status(row.failure_category, err_code)
+            raise ExtractionError(
+                err_code,
+                format_user_facing_extraction_error(status, err_code),
+                retryable=True,
+                permanent=False,
+                category=classify_failure_category(err_code),
+                status=status,
+                metadata=meta,
+                provider_outcomes=outcomes,
+            )
+
+        # Permanent negative cache entry.
+        updated_at = _as_utc(row.updated_at) or now
+        if force_refresh and (now - updated_at) >= _FORCE_REFRESH_MIN_AGE:
+            logger.info(
+                "Bypassing negative transcript cache due to force_refresh (video=%s, lang=%s)",
+                video_id,
+                language,
+            )
+            return None
+
+        err_code = row.error_code or "captions_unavailable"
+        status = classify_status(err_code)
         raise ExtractionError(
-            row.error_code or "captions_unavailable",
-            f"Cached extraction result ({row.failure_category or 'unavailable'}).",
+            err_code,
+            format_user_facing_extraction_error(status, err_code),
             retryable=False,
             permanent=True,
-            category=row.failure_category or "no_captions",  # type: ignore[arg-type]
+            category=row.failure_category or classify_failure_category(err_code),  # type: ignore[arg-type]
+            status=status,
             metadata=meta,
-            provider_outcomes=(
-                row.provider_outcomes if isinstance(row.provider_outcomes, dict) else {}
-            ),
+            provider_outcomes=outcomes,
         )
 
     async def get_transcript(
@@ -194,6 +287,7 @@ class TranscriptExtractionService:
                 retryable=False,
                 permanent=True,
                 category="video_permanent",
+                status=TranscriptStatus.VIDEO_UNAVAILABLE,
             )
         norm_lang = _normalize_language(language)
 
@@ -208,8 +302,7 @@ class TranscriptExtractionService:
             return cached
 
         lock_key = f"{video_id}:{norm_lang}"
-        local_lock = self._get_local_lock(lock_key)
-        async with local_lock:
+        async with _acquire_shared_local_lock(lock_key):
             # Re-check cache after acquiring local lock.
             cached = self._check_cache(
                 video_id,
@@ -271,12 +364,44 @@ class TranscriptExtractionService:
             if cached is not None:
                 return cached
         raise ExtractionError(
-            "rate_limited",
+            "provider_unavailable",
             "Another worker is still extracting this video transcript.",
             retryable=True,
             permanent=False,
-            category="rate_limited",
+            category="provider_broken",
+            status=TranscriptStatus.PROVIDER_UNAVAILABLE,
         )
+
+    async def _invoke_strategy(
+        self,
+        strategy: ExtractionStrategy,
+        video_id: str,
+        language: str,
+        *,
+        remaining_budget: float,
+    ) -> ExtractedVideo:
+        call_timeout = (
+            min(self._provider_timeout_seconds, remaining_budget)
+            if self._provider_timeout_seconds is not None
+            else remaining_budget
+        )
+        if _strategy_accepts_timeout(strategy):
+            coro = strategy.extract(
+                video_id,
+                language,
+                timeout_seconds=call_timeout,  # type: ignore[call-arg]
+            )
+        else:
+            coro = strategy.extract(video_id, language)
+        try:
+            return await asyncio.wait_for(coro, timeout=remaining_budget)
+        except TimeoutError as exc:
+            raise ExtractionError(
+                "timeout",
+                f"Transcript provider '{strategy.name}' timed out after {remaining_budget:.1f}s.",
+                retryable=True,
+                permanent=False,
+            ) from exc
 
     async def _extract_and_cache(
         self,
@@ -288,8 +413,8 @@ class TranscriptExtractionService:
         started = time.monotonic()
         total_attempts = 0
         outcomes: dict[str, dict[str, object]] = {}
+        errors: list[ExtractionError] = []
         best_incomplete: tuple[ExtractedVideo, TranscriptQuality] | None = None
-        last_error: ExtractionError | None = None
         stop_chain = False
 
         for strategy in self._strategies:
@@ -297,18 +422,26 @@ class TranscriptExtractionService:
                 break
             if total_attempts >= self._max_total_attempts:
                 break
-            if (time.monotonic() - started) >= self._max_wall_seconds:
+            remaining = self._max_wall_seconds - (time.monotonic() - started)
+            if remaining <= _MIN_BUDGET_REMAINING_SECONDS:
                 break
 
-            if await self._coordinator.is_provider_in_cooldown(strategy.name):
+            cooldown_reason = await self._coordinator.get_provider_cooldown_reason(strategy.name)
+            if cooldown_reason is not None:
                 outcomes[strategy.name] = {
                     "code": "cooldown_active",
-                    "category": "rate_limited",
+                    "cooldown_reason": cooldown_reason,
+                    "category": (
+                        cooldown_reason
+                        if cooldown_reason in ("ip_blocked", "bot_check", "rate_limited")
+                        else "provider_broken"
+                    ),
                     "at": datetime.now(UTC).isoformat(),
                 }
                 logger.info(
-                    "Skipping transcript provider %s (cooldown active) for video %s",
+                    "Skipping transcript provider %s (cooldown=%s) for video %s",
                     strategy.name,
+                    cooldown_reason,
                     video_id,
                 )
                 continue
@@ -318,10 +451,18 @@ class TranscriptExtractionService:
                 attempt < _MAX_SAME_PROVIDER_ATTEMPTS
                 and total_attempts < self._max_total_attempts
             ):
+                remaining = self._max_wall_seconds - (time.monotonic() - started)
+                if remaining <= _MIN_BUDGET_REMAINING_SECONDS:
+                    break
                 attempt += 1
                 total_attempts += 1
                 try:
-                    raw_video = await strategy.extract(video_id, language)
+                    raw_video = await self._invoke_strategy(
+                        strategy,
+                        video_id,
+                        language,
+                        remaining_budget=remaining,
+                    )
                     validated, quality = validate_extracted(
                         raw_video,
                         expected_video_id=video_id,
@@ -331,6 +472,7 @@ class TranscriptExtractionService:
                     await self._coordinator.reset_provider_health(strategy.name)
                     outcomes[strategy.name] = {
                         "code": "ok",
+                        "status": TranscriptStatus.TRANSCRIPT_AVAILABLE.value,
                         "quality": quality.classification,
                         "segment_count": quality.segment_count,
                         "word_count": quality.word_count,
@@ -366,27 +508,39 @@ class TranscriptExtractionService:
                         best_incomplete = (validated, quality)
                     break
                 except ExtractionError as exc:
-                    last_error = exc
+                    errors.append(exc)
                     outcomes[strategy.name] = {
                         "code": exc.code,
+                        "status": exc.status.value,
                         "category": exc.category,
                         "at": datetime.now(UTC).isoformat(),
                     }
                     logger.warning(
                         "Transcript provider %s failed "
-                        "(video=%s, code=%s, category=%s, attempt=%d)",
+                        "(video=%s, code=%s, status=%s, category=%s, attempt=%d)",
                         strategy.name,
                         video_id,
                         exc.code,
+                        exc.status.value,
                         exc.category,
                         attempt,
                     )
 
-                    if exc.code in ("rate_limited", "bot_check"):
-                        await self._coordinator.trip_rate_limit_cooldown(strategy.name)
+                    if exc.status == TranscriptStatus.IP_BLOCKED:
+                        await self._coordinator.trip_ip_block_cooldown(strategy.name)
                         break
 
-                    if exc.category == "provider_broken" and exc.code != "extractor_unavailable":
+                    if exc.status in (TranscriptStatus.BOT_CHECK, TranscriptStatus.RATE_LIMITED):
+                        await self._coordinator.trip_rate_limit_cooldown(
+                            strategy.name,
+                            reason=exc.code,
+                        )
+                        break
+
+                    if (
+                        exc.status == TranscriptStatus.PROVIDER_UNAVAILABLE
+                        and exc.code != "extractor_unavailable"
+                    ):
                         await self._coordinator.record_provider_broken(strategy.name)
                         break
 
@@ -395,13 +549,17 @@ class TranscriptExtractionService:
                         break
 
                     if (
-                        should_retry_same_provider(exc.code)
+                        exc.status == TranscriptStatus.NETWORK_ERROR
+                        and should_retry_same_provider(exc.code)
                         and attempt < _MAX_SAME_PROVIDER_ATTEMPTS
                     ):
                         backoff = float(2 ** (attempt - 1))
                         jitter = random.uniform(0.0, backoff * 0.25)
-                        await self._sleep(backoff + jitter)
-                        continue
+                        delay = backoff + jitter
+                        rem_after = self._max_wall_seconds - (time.monotonic() - started)
+                        if rem_after > delay + _MIN_BUDGET_REMAINING_SECONDS:
+                            await self._sleep(delay)
+                            continue
                     break
 
         if best_incomplete is not None:
@@ -418,17 +576,17 @@ class TranscriptExtractionService:
 
         # All providers failed: fetch lightweight oEmbed metadata only (never a transcript).
         oembed_meta, oembed_status = await self._oembed.fetch_metadata(video_id)
-        final_code = last_error.code if last_error else "captions_unavailable"
-        final_category = last_error.category if last_error else "no_captions"
-        final_message = (
-            last_error.message
-            if last_error
-            else "No transcript providers returned a usable transcript."
+        final_code, final_status, final_category, final_message = select_dominant_failure(
+            errors,
+            outcomes,
+            oembed_status=oembed_status,
         )
 
-        self._maybe_negative_cache(
+        cached_permanent = self._maybe_cache_failure(
             video_id=video_id,
             language=language,
+            final_code=final_code,
+            final_status=final_status,
             outcomes=outcomes,
             oembed_meta=oembed_meta,
             oembed_status=oembed_status,
@@ -437,70 +595,128 @@ class TranscriptExtractionService:
         raise ExtractionError(
             final_code,
             final_message,
-            retryable=False,
-            permanent=final_category
-            in ("video_permanent", "restricted", "no_captions", "invalid_quality"),
+            retryable=is_temporary_status(final_status),
+            permanent=cached_permanent or (final_code == "invalid_video_id"),
             category=final_category,
+            status=final_status,
             metadata=oembed_meta,
             provider_outcomes=outcomes,
         )
 
-    def _maybe_negative_cache(
+    def _maybe_cache_failure(
         self,
         *,
         video_id: str,
         language: str,
+        final_code: str,
+        final_status: TranscriptStatus,
         outcomes: dict[str, dict[str, object]],
         oembed_meta: VideoMetadataLite | None,
         oembed_status: int | None,
-    ) -> None:
-        """Persist negative cache ONLY for whole-video conclusions (never single-provider)."""
+    ) -> bool:
+        """Cache temporary infra failures for 3m, or permanent whole-video failures when proven.
+
+        Returns True only when a permanent negative cache row was written.
+        """
         if self._cache is None or not outcomes:
-            return
+            return False
 
         now = datetime.now(UTC)
-        attempted = [
-            v for v in outcomes.values()
-            if v.get("code") not in ("cooldown_active", "extractor_unavailable")
-        ]
-        if not attempted:
-            return
 
-        codes = {str(v.get("code")) for v in attempted}
-        categories = {str(v.get("category")) for v in attempted}
+        # Temporary infra / block / provider failures -> 3-minute temp_failed cache.
+        if is_temporary_status(final_status):
+            self._cache.upsert_temporary_failure(
+                video_id,
+                requested_language=language,
+                failure_category=final_status.value,
+                error_code=final_code,
+                expires_at=now + _TEMP_FAILURE_TTL,
+                provider_outcomes=outcomes,
+                title=oembed_meta.title if oembed_meta else None,
+                author=oembed_meta.author if oembed_meta else None,
+                thumbnail_url=oembed_meta.thumbnail_url if oembed_meta else None,
+                extractor_version=EXTRACTOR_VERSION,
+            )
+            return False
 
-        # Never cache if any provider failed transiently, rate-limited, or broke.
-        if categories.intersection({"transient", "rate_limited", "provider_broken"}):
-            return
+        skipped_infra = any(v.get("code") == "cooldown_active" for v in outcomes.values())
+        attempted = {
+            name: val
+            for name, val in outcomes.items()
+            if val.get("code") not in ("cooldown_active", "extractor_unavailable")
+        }
+        if not attempted or skipped_infra:
+            return False
 
-        oembed_confirms_unavailable = oembed_status in (401, 403, 404)
+        attempted_codes = {str(v.get("code") or "") for v in attempted.values()}
+        attempted_statuses = [classify_status(code) for code in attempted_codes]
+
+        # NEVER permanently cache if ANY provider had an infra/block/network/provider error.
+        if any(is_temporary_status(st) for st in attempted_statuses):
+            return False
+
         ttl: timedelta | None = None
         neg_category: str | None = None
         neg_code: str | None = None
 
-        if "video_unavailable" in codes and oembed_confirms_unavailable:
+        oembed_confirms_unavailable = oembed_status in (401, 403, 404)
+        if (
+            final_status == TranscriptStatus.VIDEO_UNAVAILABLE
+            and "video_unavailable" in attempted_codes
+            and oembed_confirms_unavailable
+        ):
             ttl = _NEG_TTL_VIDEO_PERMANENT
             neg_category = "video_permanent"
             neg_code = "video_unavailable"
-        elif codes.intersection({"age_restricted", "region_restricted"}):
-            ttl = _NEG_TTL_RESTRICTED
-            neg_category = "restricted"
-            neg_code = "age_restricted" if "age_restricted" in codes else "region_restricted"
-        elif len(attempted) >= max(1, min(len(self._strategies), 2)) and codes.issubset(
-            {"captions_unavailable", "language_unavailable"}
+        elif final_status == TranscriptStatus.GEO_RESTRICTED:
+            geo_count = sum(
+                1
+                for val in attempted.values()
+                if classify_status(str(val.get("code") or "")) == TranscriptStatus.GEO_RESTRICTED
+            )
+            playability_confirmed = any(
+                bool(val.get("playability_confirmed")) for val in attempted.values()
+            )
+            if geo_count >= 2 or playability_confirmed:
+                ttl = _NEG_TTL_RESTRICTED
+                neg_category = "restricted"
+                neg_code = "geo_restricted"
+        elif final_status == TranscriptStatus.UNSUPPORTED_VIDEO:
+            unsup_count = sum(
+                1
+                for val in attempted.values()
+                if classify_status(str(val.get("code") or "")) == TranscriptStatus.UNSUPPORTED_VIDEO
+            )
+            playability_confirmed = any(
+                bool(val.get("playability_confirmed")) for val in attempted.values()
+            )
+            if unsup_count >= 2 or playability_confirmed:
+                ttl = _NEG_TTL_RESTRICTED
+                neg_category = "unsupported_video"
+                neg_code = final_code
+        elif final_status in (
+            TranscriptStatus.CAPTIONS_DISABLED,
+            TranscriptStatus.CAPTIONS_UNAVAILABLE,
         ):
-            ttl = _NEG_TTL_NO_CAPTIONS
-            neg_category = "no_captions"
-            neg_code = "captions_unavailable"
-        elif len(attempted) >= max(1, min(len(self._strategies), 2)) and codes.issubset(
-            {"transcript_empty", "invalid_quality"}
-        ):
-            ttl = _NEG_TTL_INVALID_QUALITY
-            neg_category = "invalid_quality"
-            neg_code = "invalid_quality"
+            corroborating = [
+                name
+                for name, val in attempted.items()
+                if classify_status(str(val.get("code") or ""))
+                in (TranscriptStatus.CAPTIONS_DISABLED, TranscriptStatus.CAPTIONS_UNAVAILABLE)
+            ]
+            # Strict >= 2 independent providers required before permanently caching no captions.
+            if len(corroborating) >= 2 and len(corroborating) == len(attempted):
+                if attempted_codes.issubset({"transcript_empty", "invalid_quality"}):
+                    ttl = _NEG_TTL_INVALID_QUALITY
+                    neg_category = "invalid_quality"
+                    neg_code = "invalid_quality"
+                else:
+                    ttl = _NEG_TTL_NO_CAPTIONS
+                    neg_category = "no_captions"
+                    neg_code = final_code
 
         if ttl is None or neg_category is None or neg_code is None:
-            return
+            return False
 
         self._cache.upsert_negative(
             video_id,
@@ -513,4 +729,6 @@ class TranscriptExtractionService:
             author=oembed_meta.author if oembed_meta else None,
             thumbnail_url=oembed_meta.thumbnail_url if oembed_meta else None,
             extractor_version=EXTRACTOR_VERSION,
+            status="unavailable",
         )
+        return True

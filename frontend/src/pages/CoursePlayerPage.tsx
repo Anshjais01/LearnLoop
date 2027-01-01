@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   CheckCircle2,
@@ -10,13 +10,22 @@ import {
   X,
 } from 'lucide-react';
 import { AppShell } from '@/components/layout';
-import { Button, Card, Dialog, Skeleton, Tabs } from '@/components/ui';
-import { GoalCelebration } from '@/components/learn';
-import { AssistantPanel } from '@/features/assistant/AssistantPanel';
+import { Button, Card, Dialog, PanelFallback, Skeleton, Tabs } from '@/components/ui';
 import { NotesPanel } from '@/features/player/NotesPanel';
 import { ScheduleSidebar } from '@/features/player/ScheduleSidebar';
-import { ShortcutsDialog } from '@/features/player/ShortcutsDialog';
-import { QuizPanel } from '@/features/quiz/QuizPanel';
+
+const GoalCelebration = lazy(() =>
+  import('@/components/learn/GoalCelebration').then((m) => ({ default: m.GoalCelebration })),
+);
+const AssistantPanel = lazy(() =>
+  import('@/features/assistant/AssistantPanel').then((m) => ({ default: m.AssistantPanel })),
+);
+const ShortcutsDialog = lazy(() =>
+  import('@/features/player/ShortcutsDialog').then((m) => ({ default: m.ShortcutsDialog })),
+);
+const QuizPanel = lazy(() =>
+  import('@/features/quiz/QuizPanel').then((m) => ({ default: m.QuizPanel })),
+);
 import {
   detectBrowserTimezone,
   useCompleteLesson,
@@ -300,9 +309,13 @@ export function CoursePlayerPage() {
         )}
       >
         {rightTab === 'quiz' ? (
-          <QuizPanel lessonId={lesson.id} onSeek={player.seekTo} />
+          <Suspense fallback={<PanelFallback />}>
+            <QuizPanel lessonId={lesson.id} onSeek={player.seekTo} />
+          </Suspense>
         ) : rightTab === 'assistant' ? (
-          <AssistantPanel lessonId={lesson.id} onSeek={player.seekTo} />
+          <Suspense fallback={<PanelFallback />}>
+            <AssistantPanel lessonId={lesson.id} onSeek={player.seekTo} />
+          </Suspense>
         ) : (
           <NotesPanel
             courseId={courseId}
@@ -600,7 +613,11 @@ export function CoursePlayerPage() {
         </div>
       )}
 
-      <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
+        </Suspense>
+      )}
 
       <Dialog
         open={celebrationStreak !== null}
@@ -609,11 +626,15 @@ export function CoursePlayerPage() {
         size="sm"
         footer={<Button variant="primary" onClick={() => setCelebrationStreak(null)}>Keep going</Button>}
       >
-        <GoalCelebration
-          streakDays={celebrationStreak ?? 1}
-          title="Daily loop closed"
-          subtitle="You hit today's study target with verified watch time."
-        />
+        {celebrationStreak !== null && (
+          <Suspense fallback={<PanelFallback />}>
+            <GoalCelebration
+              streakDays={celebrationStreak}
+              title="Daily loop closed"
+              subtitle="You hit today's study target with verified watch time."
+            />
+          </Suspense>
+        )}
       </Dialog>
     </AppShell>
   );

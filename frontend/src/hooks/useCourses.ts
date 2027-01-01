@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, API_BASE_URL, getAccessToken } from '@/lib/api';
 import type {
@@ -22,6 +22,7 @@ export function useCourses() {
   return useQuery({
     queryKey: COURSE_KEYS.all,
     queryFn: () => api.get<CourseDTO[]>('/courses'),
+    staleTime: 2 * 60_000,
   });
 }
 
@@ -30,6 +31,7 @@ export function useCourseDetail(courseId: string | undefined) {
     queryKey: COURSE_KEYS.detail(courseId ?? ''),
     queryFn: () => api.get<CourseDetailDTO>(`/courses/${courseId}`),
     enabled: Boolean(courseId),
+    staleTime: 2 * 60_000,
   });
 }
 
@@ -128,7 +130,9 @@ function pickNewerJob(
 }
 
 export function useJobProgress(jobId: string | null | undefined) {
+  const qc = useQueryClient();
   const [streamJob, setStreamJob] = useState<ProcessingJobDTO | null>(null);
+  const invalidatedTerminalRef = useRef<string | null>(null);
   const query = useQuery({
     queryKey: COURSE_KEYS.job(jobId ?? ''),
     queryFn: () => api.get<ProcessingJobDTO>(`/jobs/${jobId}`),
@@ -194,7 +198,25 @@ export function useJobProgress(jobId: string | null | undefined) {
     return () => controller.abort();
   }, [jobId, shouldStream]);
 
-  return pickNewerJob(streamJob, query.data);
+  const activeJob = pickNewerJob(streamJob, query.data);
+  const activeJobId = activeJob?.id;
+  const activeJobStatus = activeJob?.status;
+  const activeJobCourseId = activeJob?.course_id;
+
+  useEffect(() => {
+    if (!activeJobId || !activeJobStatus) return;
+    if (activeJobStatus === 'completed' || activeJobStatus === 'failed') {
+      const key = `${activeJobId}:${activeJobStatus}`;
+      if (activeJobCourseId && invalidatedTerminalRef.current !== key) {
+        invalidatedTerminalRef.current = key;
+        qc.invalidateQueries({ queryKey: COURSE_KEYS.detail(activeJobCourseId) });
+      }
+    } else {
+      invalidatedTerminalRef.current = null;
+    }
+  }, [activeJobId, activeJobStatus, activeJobCourseId, qc]);
+
+  return activeJob;
 }
 
 export function useRetryJob() {

@@ -4,7 +4,7 @@ import { AlertTriangle, Search } from 'lucide-react';
 import { AppShell } from '@/components/layout';
 import { Button, Card, Input } from '@/components/ui';
 import { BYOKOnboardingBanner } from '@/features/byok/BYOKOnboardingBanner';
-import { resolveFriendlyError } from '@/features/course-new/jobErrors';
+import { classifyJobError, resolveFriendlyError } from '@/features/course-new/jobErrors';
 import { JobProgressStepper } from '@/features/course-new/JobProgressStepper';
 import { PreviewCard } from '@/features/course-new/PreviewCard';
 import { StartPointSelector } from '@/features/course-new/StartPointSelector';
@@ -14,6 +14,7 @@ import {
   type StartPointMode,
 } from '@/features/course-new/startPoint';
 import { StudyAvailabilityStep } from '@/features/course-new/StudyAvailabilityStep';
+import { TranscriptPanel } from '@/features/course-new/TranscriptPanel';
 import {
   WizardStepIndicator,
   type WizardStep,
@@ -24,8 +25,10 @@ import {
   useCreateCourse,
   useCurrentUser,
   useJobProgress,
+  usePasteTranscript,
   usePreviewCourse,
   useRetryJob,
+  useUploadTranscriptFile,
   type CoursePreviewDTO,
   type ProcessingJobDTO,
 } from '@/hooks';
@@ -33,6 +36,44 @@ import { ApiError } from '@/lib/api';
 import { isValidYouTubeUrl } from '@/lib/urlParser';
 
 const ALL_WEEKDAYS = [0, 1, 2, 3, 4, 5, 6];
+
+function TranscriptRecoverySection({
+  courseId,
+  onJobStarted,
+}: {
+  courseId: string;
+  onJobStarted: (job: ProcessingJobDTO) => void;
+}) {
+  const [transcriptError, setTranscriptError] = useState<string | null>(null);
+  const pasteTranscript = usePasteTranscript(courseId);
+  const uploadTranscript = useUploadTranscriptFile(courseId);
+
+  return (
+    <TranscriptPanel
+      heading="Upload or paste a transcript to continue"
+      isBusy={pasteTranscript.isPending || uploadTranscript.isPending}
+      error={transcriptError}
+      onPaste={async (content, format) => {
+        setTranscriptError(null);
+        try {
+          const res = await pasteTranscript.mutateAsync({ content, format });
+          onJobStarted(res.job);
+        } catch (err) {
+          setTranscriptError(extractApiErrorMessage(err));
+        }
+      }}
+      onUploadFile={async (file) => {
+        setTranscriptError(null);
+        try {
+          const res = await uploadTranscript.mutateAsync({ file });
+          onJobStarted(res.job);
+        } catch (err) {
+          setTranscriptError(extractApiErrorMessage(err));
+        }
+      }}
+    />
+  );
+}
 
 export function NewCoursePage() {
   const [params] = useSearchParams();
@@ -67,6 +108,20 @@ export function NewCoursePage() {
   const retryJob = useRetryJob();
 
   const activeJob = liveJob ?? createdJob;
+  const activeJobFailed = activeJob?.status === 'failed';
+  const activeJobError = activeJobFailed
+    ? classifyJobError(
+        activeJob.error_code,
+        activeJob.error_detail,
+        undefined,
+        { checkpoint: activeJob.checkpoint },
+      )
+    : null;
+  const showTranscriptRecovery =
+    step === 'generate' &&
+    Boolean(courseId) &&
+    activeJobFailed &&
+    Boolean(activeJobError?.transcriptActionable);
   const isPlaylistPreview = preview?.kind === 'playlist';
   const effectiveStartSeconds = isPlaylistPreview
     ? 0
@@ -255,13 +310,21 @@ export function NewCoursePage() {
 
         {step === 'generate' && courseId && (
           activeJob ? (
-            <JobProgressStepper
-              job={activeJob}
-              videoTitle={preview?.title}
-              isRetrying={retryJob.isPending}
-              onRetry={() => retryJob.mutate(activeJob.id)}
-              onOpenCourse={() => navigate(`/courses/${courseId}`)}
-            />
+            <div className="space-y-4 min-w-0">
+              <JobProgressStepper
+                job={activeJob}
+                videoTitle={preview?.title}
+                isRetrying={retryJob.isPending}
+                onRetry={() => retryJob.mutate(activeJob.id)}
+                onOpenCourse={() => navigate(`/courses/${courseId}`)}
+              />
+              {showTranscriptRecovery && (
+                <TranscriptRecoverySection
+                  courseId={courseId}
+                  onJobStarted={(job) => setCreatedJob(job)}
+                />
+              )}
+            </div>
           ) : (
             <Card variant="index" className="p-4 sm:p-5 space-y-4">
               <h2 className="font-serif text-[22px] font-medium text-ink">Course created</h2>

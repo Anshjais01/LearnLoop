@@ -28,6 +28,7 @@ export function useProfile() {
   return useQuery({
     queryKey: PROFILE_KEYS.profile,
     queryFn: () => api.get<UserDTO>('/profile'),
+    staleTime: 5 * 60_000,
   });
 }
 

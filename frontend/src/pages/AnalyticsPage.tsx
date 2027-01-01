@@ -1,15 +1,7 @@
 import { Link } from 'react-router-dom';
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import { AppShell } from '@/components/layout';
 import { Button, Card, Skeleton } from '@/components/ui';
+import { SimpleBarChart } from '@/features/analytics/SimpleBarChart';
 import { formatShortDate, useAnalytics } from '@/hooks';
 import { formatDuration } from '@/lib/time';
 
@@ -52,8 +44,9 @@ export function AnalyticsPage() {
 
   const hasActivity = data.total_unique_watched_minutes > 0 || data.total_lessons_completed > 0;
   const chartData = data.daily_trend.map((p) => ({
-    date: formatShortDate(p.local_date),
-    minutes: Math.round(p.watched_minutes),
+    label: formatShortDate(p.local_date),
+    fullLabel: formatShortDate(p.local_date),
+    value: Math.round(p.watched_minutes),
   }));
 
   return (
@@ -97,22 +90,12 @@ export function AnalyticsPage() {
             <Card className="lg:col-span-7 p-4 sm:p-5 space-y-3 min-w-0">
               <h2 className="font-serif text-[20px] font-medium text-ink">Daily study minutes</h2>
               <div className="h-[clamp(13rem,30vh,17rem)] w-full min-w-0">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={chartData} margin={{ top: 4, right: 8, left: -12, bottom: 4 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
-                    <XAxis dataKey="date" tick={{ fill: 'var(--ink-muted)', fontSize: 11 }} minTickGap={16} />
-                    <YAxis tick={{ fill: 'var(--ink-muted)', fontSize: 11 }} />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: 'var(--surface)',
-                        borderColor: 'var(--border)',
-                        borderRadius: '6px',
-                        color: 'var(--ink)',
-                      }}
-                    />
-                    <Bar dataKey="minutes" fill="var(--accent)" radius={[4, 4, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
+                <SimpleBarChart
+                  data={chartData}
+                  barColor="var(--accent)"
+                  valueSuffix="m"
+                  ariaLabel="Daily study minutes over the last 30 days"
+                />
               </div>
             </Card>
 
@@ -154,27 +137,17 @@ export function AnalyticsPage() {
               A topic counts as mastered once completed and scored 70% or higher on its quiz.
             </p>
             <div className="h-[clamp(13rem,28vh,16rem)] w-full min-w-0">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={data.quiz_performance_by_topic.slice(0, 10)} margin={{ top: 4, right: 8, left: -12, bottom: 4 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
-                  <XAxis
-                    dataKey="topic_title"
-                    tick={{ fill: 'var(--ink-muted)', fontSize: 11 }}
-                    tickFormatter={(v: string) => (v.length > 14 ? `${v.slice(0, 12)}…` : v)}
-                    minTickGap={12}
-                  />
-                  <YAxis domain={[0, 100]} tick={{ fill: 'var(--ink-muted)', fontSize: 11 }} />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: 'var(--surface)',
-                      borderColor: 'var(--border)',
-                      borderRadius: '6px',
-                      color: 'var(--ink)',
-                    }}
-                  />
-                  <Bar dataKey="best_score_pct" fill="var(--done)" radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
+              <SimpleBarChart
+                data={data.quiz_performance_by_topic.slice(0, 10).map((t) => ({
+                  label: t.topic_title,
+                  fullLabel: t.topic_title,
+                  value: Math.round(t.best_score_pct),
+                }))}
+                barColor="var(--done)"
+                yDomainMax={100}
+                valueSuffix="%"
+                ariaLabel="Quiz performance percentage by topic"
+              />
             </div>
           </Card>
         )}

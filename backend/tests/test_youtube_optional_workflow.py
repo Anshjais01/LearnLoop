@@ -274,7 +274,9 @@ async def test_public_video_creates_course_and_attempts_youtubei_without_youtube
 
     attempted_strategies: list[str] = []
 
-    async def fake_node_run(self, *, video_id: str, strategy: str, language: str = "en"):
+    async def fake_node_run(
+        self, *, video_id: str, strategy: str, language: str = "en", **_: object
+    ):
         attempted_strategies.append(strategy)
         return {
             "video_id": video_id,
@@ -346,7 +348,9 @@ async def test_youtubei_failure_attempts_next_transcript_provider(
 
     attempted_strategies: list[str] = []
 
-    async def fake_node_run(self, *, video_id: str, strategy: str, language: str = "en"):
+    async def fake_node_run(
+        self, *, video_id: str, strategy: str, language: str = "en", **_: object
+    ):
         attempted_strategies.append(strategy)
         if strategy == "youtubei":
             raise ExtractionError(
@@ -408,7 +412,9 @@ async def test_all_transcript_providers_fail_uses_gemini_video_fallback(
 
     video_calls: list[str] = []
 
-    async def failing_node_run(self, *, video_id: str, strategy: str, language: str = "en"):
+    async def failing_node_run(
+        self, *, video_id: str, strategy: str, language: str = "en", **_: object
+    ):
         raise ExtractionError("captions_unavailable", "No captions", retryable=False)
 
     with (
@@ -539,7 +545,9 @@ async def test_playlist_processing_without_youtube_key(
             ],
         }
 
-    async def fake_node_run(self, *, video_id: str, strategy: str, language: str = "en"):
+    async def fake_node_run(
+        self, *, video_id: str, strategy: str, language: str = "en", **_: object
+    ):
         return {
             "video_id": video_id,
             "title": f"Title {video_id}",
@@ -618,7 +626,9 @@ async def test_unknown_duration_with_45min_start_succeeds_when_youtubei_is_90min
         for i in range(180)  # 0s..5400s (90 minutes), ~36 WPM
     ]
 
-    async def fake_node_run(self, *, video_id: str, strategy: str, language: str = "en"):
+    async def fake_node_run(
+        self, *, video_id: str, strategy: str, language: str = "en", **_: object
+    ):
         return {
             "video_id": video_id,
             "title": "90-Minute Deep Learning Lecture",
@@ -688,7 +698,9 @@ async def test_unknown_duration_with_45min_start_fails_when_youtubei_is_10min(
         for i in range(60)  # 0s..600s (10 minutes), ~100 WPM
     ]
 
-    async def fake_node_run(self, *, video_id: str, strategy: str, language: str = "en"):
+    async def fake_node_run(
+        self, *, video_id: str, strategy: str, language: str = "en", **_: object
+    ):
         return {
             "video_id": video_id,
             "title": "10-Minute Lecture",
@@ -922,8 +934,8 @@ async def test_node_runner_falls_back_to_sync_subprocess_on_not_implemented(
     tmp_path: Path,
 ) -> None:
     """Windows SelectorEventLoop raises NotImplementedError; runner falls back to subprocess."""
+    import io
     import json
-    import subprocess
 
     from app.services.transcripts.extraction.node_runner import NodeExtractorRunner
 
@@ -936,9 +948,20 @@ async def test_node_runner_falls_back_to_sync_subprocess_on_not_implemented(
         require_node_modules=False,
     )
     fake_stdout = json.dumps({"ok": True, "data": {"video_id": "aircAruvnKk"}}).encode("utf-8")
-    fake_completed = subprocess.CompletedProcess(
-        args=["node"], returncode=0, stdout=fake_stdout, stderr=b""
-    )
+
+    class _FakePopen:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(fake_stdout)
+            self.stderr = io.BytesIO(b"")
+            self.returncode = 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return 0
+
+        def kill(self) -> None:
+            self.returncode = -9
 
     with (
         patch(
@@ -946,9 +969,9 @@ async def test_node_runner_falls_back_to_sync_subprocess_on_not_implemented(
             new=AsyncMock(side_effect=NotImplementedError),
         ),
         patch(
-            "app.services.transcripts.extraction.node_runner.subprocess.run",
-            return_value=fake_completed,
-        ) as mock_run,
+            "app.services.transcripts.extraction.node_runner.subprocess.Popen",
+            side_effect=_FakePopen,
+        ) as mock_popen,
     ):
         result = await runner._run_raw(
             payload={"video_id": "aircAruvnKk", "strategy": "youtubei", "language": "en"},
@@ -958,4 +981,4 @@ async def test_node_runner_falls_back_to_sync_subprocess_on_not_implemented(
 
     assert result["ok"] is True
     assert result["data"]["video_id"] == "aircAruvnKk"
-    assert mock_run.call_count == 1
+    assert mock_popen.call_count == 1

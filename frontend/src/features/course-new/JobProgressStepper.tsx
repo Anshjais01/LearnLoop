@@ -1,19 +1,27 @@
 import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
   ListVideo,
   Loader2,
+  RefreshCw,
   RotateCcw,
+  Settings,
   XCircle,
 } from 'lucide-react';
 import { Button, Card } from '@/components/ui';
 import type { JobStage, ProcessingJobDTO } from '@/hooks';
 import { cn } from '@/lib/cn';
-import { classifyJobError, type JobErrorProvider } from './jobErrors';
+import {
+  classifyJobError,
+  getFallbackStatusSummary,
+  type SanitizedProviderEvent,
+} from './jobErrors';
 
 interface StepDefinition {
   id: string;
@@ -44,12 +52,81 @@ const PROGRESS_STEPS: StepDefinition[] = [
 
 const QUEUE_STALL_WARNING_MS = 15_000;
 
-const PROVIDER_LABELS: Record<JobErrorProvider, string> = {
-  gemini: 'Gemini',
-  youtube: 'YouTube',
-  network: 'Network',
-  general: 'System',
-};
+function ProviderEventHistory({
+  events,
+  open,
+  onToggle,
+  id,
+  tone = 'neutral',
+}: {
+  events: SanitizedProviderEvent[];
+  open: boolean;
+  onToggle: () => void;
+  id: string;
+  tone?: 'neutral' | 'danger';
+}) {
+  if (events.length === 0) return null;
+  return (
+    <div
+      className={cn(
+        'border-t pt-2.5 space-y-2 min-w-0',
+        tone === 'danger' ? 'border-danger/25' : 'border-border/70',
+      )}
+    >
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={id}
+        onClick={onToggle}
+        className={cn(
+          'inline-flex items-center gap-1.5 font-mono text-[11px] font-medium transition-colors hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-bg rounded-sm',
+          tone === 'danger'
+            ? 'text-danger focus-visible:ring-danger'
+            : 'text-ink-muted hover:text-ink focus-visible:ring-accent',
+        )}
+      >
+        {open ? (
+          <ChevronUp className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+        ) : (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+        )}
+        <span>
+          {open
+            ? 'Hide provider events'
+            : `Show provider events (${events.length})`}
+        </span>
+      </button>
+
+      {open && (
+        <ol
+          id={id}
+          className="space-y-1.5 rounded-sm border border-border bg-surface p-2.5 min-w-0"
+        >
+          {events.map((ev, idx) => (
+            <li
+              key={`${ev.at ?? 'ev'}-${idx}`}
+              className="space-y-0.5 text-[12px] text-ink-muted min-w-0"
+            >
+              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-ink min-w-0">
+                <span className="font-medium">{ev.fromProviderLabel}</span>
+                <ArrowRight className="h-3 w-3 shrink-0 text-ink-muted" strokeWidth={1.75} />
+                <span className="font-medium">{ev.toProviderLabel}</span>
+                {ev.reason && (
+                  <span className="rounded-sm border border-border bg-surface-2 px-1.5 py-0.5 text-[10px] text-ink-muted">
+                    {ev.reason}
+                  </span>
+                )}
+              </div>
+              {ev.message && (
+                <p className="leading-relaxed break-words [overflow-wrap:anywhere]">{ev.message}</p>
+              )}
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
 
 function findActiveStepIndex(stage: JobStage): number {
   if (stage === 'queued') return -1;
@@ -98,12 +175,14 @@ export function JobProgressStepper({
   onRetry,
   isRetrying,
   onOpenCourse,
+  hideContinueButton = false,
 }: {
   job: ProcessingJobDTO;
   videoTitle?: string;
   onRetry: () => void;
   isRetrying: boolean;
   onOpenCourse: () => void;
+  hideContinueButton?: boolean;
 }) {
   const currentIdx = findActiveStepIndex(job.stage);
   const failed = job.status === 'failed';
@@ -116,6 +195,7 @@ export function JobProgressStepper({
   const [waitedMs, setWaitedMs] = useState(0);
   const [showDetails, setShowDetails] = useState(false);
   const [showTechDetails, setShowTechDetails] = useState(false);
+  const [showProviderEvents, setShowProviderEvents] = useState(false);
 
   useEffect(() => {
     if (!isQueued) {
@@ -131,13 +211,27 @@ export function JobProgressStepper({
   }, [isQueued, job.updated_at, job.created_at]);
 
   const queueStalled = isQueued && job.attempts === 0 && waitedMs >= QUEUE_STALL_WARNING_MS;
+  const fallback = getFallbackStatusSummary(job);
   const classifiedError = failed
     ? classifyJobError(
         job.error_code,
         job.error_detail,
-        'Check your configured LLM API key (GEMINI_API_KEY) and retry.',
+        'Check your configured AI providers in Settings → API Providers and retry.',
+        { checkpoint: job.checkpoint },
       )
     : null;
+
+  const fallbackModelSuffix = fallback.modelUsed ? ` (${fallback.modelUsed})` : '';
+  const fallbackBannerTitle = fallback.isRecoveredFallback
+    ? `Completed with backup provider (${fallback.activeProviderLabel})`
+    : `Switched to ${fallback.toProviderLabel} automatically`;
+  const fallbackBannerBody = fallback.fromProvider
+    ? fallback.isRecoveredFallback
+      ? `${fallback.fromProviderLabel} hit ${fallback.lastReasonLabel}. Generation recovered automatically using ${fallback.activeProviderLabel}${fallbackModelSuffix}.`
+      : `${fallback.fromProviderLabel} hit ${fallback.lastReasonLabel}. Continuing automatically with ${fallback.toProviderLabel}${fallbackModelSuffix} from your saved checkpoint — no manual retry needed.`
+    : fallback.isRecoveredFallback
+      ? `Generation completed automatically using backup provider ${fallback.activeProviderLabel}${fallbackModelSuffix}.`
+      : `Continuing automatically with backup provider ${fallback.toProviderLabel}${fallbackModelSuffix} from your saved checkpoint — no manual retry needed.`;
 
   const shortStatusLabel = failed
     ? classifiedError?.title ?? 'Generation failed'
@@ -260,6 +354,63 @@ export function JobProgressStepper({
         )}
       </div>
 
+      {/* Informational automatic provider fallback status (not an error) */}
+      {!failed && fallback.hasFallback && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={cn(
+            'space-y-2.5 rounded-sm border p-3.5 text-[13px] text-ink min-w-0',
+            fallback.isRecoveredFallback
+              ? 'border-done/35 bg-[var(--done-wash)]'
+              : 'border-accent/40 bg-[var(--warning-soft)]',
+          )}
+        >
+          <div className="flex items-start gap-2.5 min-w-0">
+            <RefreshCw
+              className={cn(
+                'h-4 w-4 shrink-0 mt-0.5',
+                fallback.isRecoveredFallback ? 'text-done' : 'text-[var(--warning-text)]',
+              )}
+              strokeWidth={1.75}
+            />
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                <span
+                  className={cn(
+                    'inline-flex items-center rounded-sm border bg-surface px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.06em]',
+                    fallback.isRecoveredFallback
+                      ? 'border-done/35 text-done'
+                      : 'border-accent/40 text-[var(--warning-text)]',
+                  )}
+                >
+                  {fallback.isRecoveredFallback ? 'Recovered via backup' : 'Automatic fallback'}
+                </span>
+                {fallback.activeProvider && (
+                  <span className="font-mono text-[11px] text-ink-muted">
+                    {fallback.activeProviderLabel}
+                  </span>
+                )}
+              </div>
+              <h3 className="text-[13px] font-semibold text-ink break-words">
+                {fallbackBannerTitle}
+              </h3>
+              <p className="text-[12px] leading-relaxed text-ink-muted break-words [overflow-wrap:anywhere]">
+                {fallbackBannerBody}
+              </p>
+            </div>
+          </div>
+
+          <ProviderEventHistory
+            events={fallback.events}
+            open={showProviderEvents}
+            onToggle={() => setShowProviderEvents((prev) => !prev)}
+            id="job-provider-events"
+            tone="neutral"
+          />
+        </div>
+      )}
+
       {/* Collapsible stage breakdown (hidden by default) */}
       <div className="border-t border-border pt-3 space-y-2.5 min-w-0">
         <button
@@ -343,7 +494,7 @@ export function JobProgressStepper({
             <div className="min-w-0 flex-1 space-y-1.5">
               <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                 <span className="inline-flex items-center rounded-sm border border-danger/40 bg-surface px-2 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.06em] text-danger">
-                  {PROVIDER_LABELS[classifiedError.provider]}
+                  {classifiedError.providerLabel}
                 </span>
                 <span className="inline-flex items-center rounded-sm border border-border bg-surface-2 px-2 py-0.5 font-mono text-[10px] uppercase tracking-[0.06em] text-ink-muted">
                   {classifiedError.category}
@@ -364,6 +515,14 @@ export function JobProgressStepper({
               </p>
             </div>
           </div>
+
+          <ProviderEventHistory
+            events={fallback.events}
+            open={showProviderEvents}
+            onToggle={() => setShowProviderEvents((prev) => !prev)}
+            id="job-error-provider-events"
+            tone="danger"
+          />
 
           {classifiedError.sanitizedDetail && (
             <div className="border-t border-danger/25 pt-2.5 space-y-2 min-w-0">
@@ -405,21 +564,32 @@ export function JobProgressStepper({
             >
               Retry
             </Button>
+            {classifiedError.needsProviderConfig && (
+              <Link
+                to="/settings/api-providers"
+                className="inline-flex items-center gap-1.5 rounded-sm border border-border bg-surface px-3 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-bg"
+              >
+                <Settings className="h-3.5 w-3.5 shrink-0 text-ink-muted" strokeWidth={1.5} />
+                <span>Configure providers</span>
+              </Link>
+            )}
           </div>
         </div>
       )}
 
-      <div className="flex justify-end pt-1">
-        {done ? (
-          <Button variant="primary" className="w-full sm:w-auto" onClick={onOpenCourse}>
-            Open Course
-          </Button>
-        ) : (
-          <Button variant="secondary" disabled className="w-full sm:w-auto">
-            Continue to course
-          </Button>
-        )}
-      </div>
+      {(done || !hideContinueButton) && (
+        <div className="flex justify-end pt-1">
+          {done ? (
+            <Button variant="primary" className="w-full sm:w-auto" onClick={onOpenCourse}>
+              Open Course
+            </Button>
+          ) : (
+            <Button variant="secondary" disabled className="w-full sm:w-auto">
+              Continue to course
+            </Button>
+          )}
+        </div>
+      )}
     </Card>
   );
 }

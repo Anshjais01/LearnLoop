@@ -48,6 +48,7 @@ from app.services.scheduler.dp_scheduler import schedule_topics
 from app.services.scheduler.types import ScheduleConfig, SubtopicSpec, TopicSpec
 from app.services.transcripts.extraction import (
     ExtractionError,
+    ExtractionStrategy,
     NodeExtractorRunner,
     OEmbedClient,
     PythonTranscriptApiStrategy,
@@ -56,6 +57,7 @@ from app.services.transcripts.extraction import (
     ValidationThresholds,
     YoutubeiJsStrategy,
     YoutubeTranscriptStrategy,
+    format_user_facing_extraction_error,
 )
 from app.services.transcripts.fallback import (
     FALLBACK_ELIGIBLE_CODES,
@@ -462,19 +464,52 @@ def _llm_supports_video(llm: object) -> bool:
     return bool(getattr(llm, "supports_video_url", hasattr(llm, "generate_structured_from_video")))
 
 
+_DEFAULT_COORDINATORS: dict[str, ValkeyCoordinator] = {}
+
+
+def get_shared_coordinator(redis_url: str | None) -> ValkeyCoordinator:
+    """Return a per-URL shared coordinator so offline in-process cooldowns persist across jobs."""
+    key = (redis_url or "").strip()
+    coord = _DEFAULT_COORDINATORS.get(key)
+    if coord is None:
+        coord = ValkeyCoordinator(key or None)
+        _DEFAULT_COORDINATORS[key] = coord
+    return coord
+
+
+_get_shared_coordinator = get_shared_coordinator
+
+
 def build_default_transcript_extractor(
     factory: sessionmaker[Session],
     settings: Settings | None = None,
+    *,
+    coordinator: ValkeyCoordinator | None = None,
 ) -> TranscriptExtractionService | None:
     """Return configured transcript-first extractor, or None when unofficial flag is off."""
     cfg = settings or get_settings()
     if not cfg.enable_unofficial_transcripts:
         return None
-    runner = NodeExtractorRunner(
-        node_binary=cfg.node_binary,
-        extractor_dir=cfg.transcript_extractor_dir,
-        timeout_seconds=cfg.transcript_extractor_timeout_seconds,
-    )
+    coord = coordinator or _get_shared_coordinator(cfg.redis_url)
+    strategies: list[ExtractionStrategy] = []
+    if cfg.enable_node_transcript_extractor:
+        runner = NodeExtractorRunner(
+            node_binary=cfg.node_binary,
+            extractor_dir=cfg.transcript_extractor_dir,
+            timeout_seconds=cfg.transcript_extractor_timeout_seconds,
+            max_concurrency=cfg.transcript_max_concurrency,
+        )
+        strategies.append(YoutubeiJsStrategy(runner))
+        strategies.append(YoutubeTranscriptStrategy(runner))
+    if cfg.enable_python_transcript_extractor:
+        strategies.append(
+            PythonTranscriptApiStrategy(
+                timeout_seconds=cfg.transcript_python_timeout_seconds,
+                max_concurrency=cfg.transcript_max_concurrency,
+            )
+        )
+    if not strategies:
+        return None
     thresholds = ValidationThresholds(
         min_words=cfg.transcript_min_words,
         max_duplicate_ratio=cfg.transcript_max_duplicate_ratio,
@@ -483,16 +518,18 @@ def build_default_transcript_extractor(
         max_gap_seconds=cfg.transcript_max_gap_seconds,
         min_wpm=cfg.transcript_min_wpm,
     )
+    provider_timeout = (
+        cfg.transcript_extractor_timeout_seconds
+        if cfg.enable_node_transcript_extractor
+        else cfg.transcript_python_timeout_seconds
+    )
     return TranscriptExtractionService(
-        strategies=[
-            YoutubeiJsStrategy(runner),
-            YoutubeTranscriptStrategy(runner),
-            PythonTranscriptApiStrategy(),
-        ],
+        strategies=strategies,
         cache_repo=TranscriptCacheRepository(factory),
         oembed_client=OEmbedClient(),
-        coordinator=ValkeyCoordinator(cfg.redis_url),
+        coordinator=coord,
         thresholds=thresholds,
+        provider_timeout_seconds=provider_timeout,
     )
 
 
@@ -575,6 +612,10 @@ async def _run_transcript_pipeline(
     persist_state: Callable[[str, int, str], None],
     base_pct: int,
     span_pct: int,
+    saved_checkpoint: PipelineCheckpoint | None = None,
+    on_checkpoint: Callable[[PipelineCheckpoint], None] | None = None,
+    course_id: str | None = None,
+    job_id: str | None = None,
 ) -> PipelineResult:
     def _on_tx_stage(
         tx_cp: PipelineCheckpoint,
@@ -584,11 +625,20 @@ async def _run_transcript_pipeline(
         _title: str = v_input.title,
         _mode: str = analysis_mode,
     ) -> None:
+        if on_checkpoint is not None:
+            on_checkpoint(tx_cp)
+        provider_label = tx_cp.active_provider or getattr(llm, "last_provider_used", None) or "ai"
+        stage_label = tx_cp.current_stage.replace("_", " ")
+        unit_detail = ""
+        if tx_cp.current_stage in ("generating_notes", "generating_quizzes"):
+            unit_detail = (
+                f" (Topic {tx_cp.current_topic_index + 1}, "
+                f"Lesson {tx_cp.current_lesson_index + 1})"
+            )
         persist_state(
             tx_cp.current_stage,
             _base + int(0.5 * _span),
-            f"Analyzing '{_title}' via {_mode.replace('_', ' ')}: "
-            f"{tx_cp.current_stage.replace('_', ' ')}",
+            f"Generating '{_title}' with {provider_label}: {stage_label}{unit_detail}",
         )
 
     relevant_chapters = (
@@ -609,6 +659,9 @@ async def _run_transcript_pipeline(
             float(v_input.duration_seconds) if v_input.duration_seconds > 0 else None
         ),
         chapters=relevant_chapters or None,
+        checkpoint=saved_checkpoint,
+        course_id=course_id,
+        job_id=job_id,
     )
     return tx_res.model_copy(update={"analysis_mode": analysis_mode})
 
@@ -656,9 +709,11 @@ async def run_gemini_video_course(
     audio_transcriber: AudioTranscriber | None = None,
     youtube_client: Any | None = None,
     user_gemini_api_key: str | None = None,
+    coordinator: ValkeyCoordinator | None = None,
 ) -> list[tuple[UUID, PipelineResult]]:
     """Analyze every video in playlist order (transcript-first, Gemini video fallback)."""
     settings = get_settings()
+    coord = coordinator or _get_shared_coordinator(settings.redis_url)
     state: dict[str, Any] = dict(initial_checkpoint)
     state["daily_target_minutes"] = daily_target_minutes
     state["study_weekdays"] = study_weekdays
@@ -673,6 +728,25 @@ async def run_gemini_video_course(
     used_modes: set[str] = set()
     total = max(len(video_ids), 1)
 
+    def _merge_provider_metadata(
+        target: dict[str, Any], existing: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Preserve out-of-band provider switch metadata written by callbacks."""
+        base = dict(existing or {})
+        merged = dict(base)
+        existing_events = base.get("provider_events")
+        target_events = target.get("provider_events")
+        merged.update(target)
+        if isinstance(existing_events, list) and existing_events and (
+            not isinstance(target_events, list) or len(existing_events) >= len(target_events)
+        ):
+            merged["provider_events"] = list(existing_events)
+            target["provider_events"] = list(existing_events)
+        for key in ("used_fallback", "active_provider", "last_failure_reason"):
+            if key not in target and key in base:
+                merged[key] = base[key]
+        return merged
+
     def _persist_state(stage_name: str, overall_pct: int, msg: str) -> None:
         state["completed_video_ids"] = completed_ids
         state["video_results_by_id"] = results_json
@@ -685,7 +759,7 @@ async def run_gemini_video_course(
             cp_job = cp_db.scalar(select(ProcessingJob).where(ProcessingJob.id == job_id))
             if cp_job is None:
                 return
-            cp_job.checkpoint_data = dict(state)
+            cp_job.checkpoint_data = _merge_provider_metadata(state, cp_job.checkpoint_data)
             cp_job.stage = _STAGE_TO_JOB_STAGE.get(stage_name, JobStage.OUTLINING)
             cp_job.progress_pct = max(0, min(95, overall_pct))
             cp_job.message = msg[:500]
@@ -757,7 +831,9 @@ async def run_gemini_video_course(
             video_start = int(start_time_seconds) if len(video_ids) == 1 else 0
             _validate_start_time(video_start, real_duration_seconds)
             pref_row = TranscriptRepository(v_db).get_preferred_for_video(user_id, vid)
-            if pref_row is not None:
+            if pref_row is not None and not (
+                force_refresh and pref_row.source == TranscriptSource.UNOFFICIAL
+            ):
                 existing_user_tx = _transcript_row_to_data(pref_row)
             v_input = VideoAnalysisInput(
                 video_id=video.youtube_video_id,
@@ -775,6 +851,27 @@ async def run_gemini_video_course(
 
         # Step 1: Prefer existing per-user transcript (user uploads beat unofficial rows).
         res: PipelineResult | None = None
+        saved_tx_cp: PipelineCheckpoint | None = None
+        raw_saved_cp = video_checkpoints.get(vid_key)
+        if isinstance(raw_saved_cp, dict) and "transcript_hash" in raw_saved_cp:
+            try:
+                saved_tx_cp = PipelineCheckpoint.model_validate(raw_saved_cp)
+            except Exception:
+                saved_tx_cp = None
+
+        def _capture_tx_cp(tx_cp: PipelineCheckpoint, *, _vid_key: str = vid_key) -> None:
+            video_checkpoints[_vid_key] = tx_cp.model_dump(mode="json")
+            state["active_provider"] = tx_cp.active_provider or state.get("active_provider")
+            state["current_topic_index"] = tx_cp.current_topic_index
+            state["current_lesson_index"] = tx_cp.current_lesson_index
+            state["completed_topics"] = list(tx_cp.completed_topics)
+            state["completed_lessons"] = list(tx_cp.completed_lessons)
+            state["pending_units"] = list(tx_cp.pending_units)
+            state["provider_by_unit"] = dict(tx_cp.provider_by_unit)
+            state["last_successful_checkpoint"] = tx_cp.last_successful_checkpoint
+            if tx_cp.last_failure_reason:
+                state["last_failure_reason"] = tx_cp.last_failure_reason
+
         if existing_user_tx is not None:
             sliced_tx = existing_user_tx
             if v_input.start_time_seconds > 0 and existing_user_tx.has_timestamps:
@@ -798,10 +895,16 @@ async def run_gemini_video_course(
                 persist_state=_persist_state,
                 base_pct=base_pct,
                 span_pct=span_pct,
+                saved_checkpoint=saved_tx_cp,
+                on_checkpoint=_capture_tx_cp,
+                course_id=str(course_id),
+                job_id=str(job_id),
             )
 
         # Step 2: Transcript-first multi-strategy extraction (never fails the job on error).
         tx_already_attempted = False
+        tx_error: ExtractionError | None = None
+        deferred_partial_tx: TranscriptData | None = None
         if res is None and transcript_extractor is not None:
             tx_already_attempted = True
             _persist_state(
@@ -870,6 +973,7 @@ async def run_gemini_video_course(
                         ",".join(quality.reasons) if quality else "",
                     )
                     tx_meta[vid_key]["routed_to"] = "gemini_video"
+                    deferred_partial_tx = extracted.to_transcript_data()
                 else:
                     # Backfill missing video metadata only where empty.
                     with factory() as meta_db:
@@ -925,32 +1029,117 @@ async def run_gemini_video_course(
                         persist_state=_persist_state,
                         base_pct=base_pct,
                         span_pct=span_pct,
+                        saved_checkpoint=saved_tx_cp,
+                        on_checkpoint=_capture_tx_cp,
+                        course_id=str(course_id),
+                        job_id=str(job_id),
                     )
             except ExtractionError as exc:
+                tx_error = exc
                 tx_meta[vid_key] = {
                     "code": exc.code,
+                    "status": exc.status.value,
                     "category": exc.category,
+                    "message": exc.message,
+                    "user_message": format_user_facing_extraction_error(exc.status, exc.code),
                     "providers_tried": list(exc.provider_outcomes.keys()),
                     "routed_to": "gemini_video",
                 }
                 logger.warning(
-                    "Job %s transcript-first unavailable for %s (%s); continuing to Gemini video.",
+                    "Job %s transcript-first unavailable for %s (%s/%s); "
+                    "evaluating video fallback.",
                     job_id,
                     v_input.video_id,
                     exc.code,
+                    exc.status.value,
                 )
 
-        # Step 3: Gemini direct-video path (preserved verbatim when no transcript used).
+        # Step 3: Gemini direct-video path (strictly gated).
         if res is None:
-            if not _llm_supports_video(llm):
-                err = LLMError(
-                    "No usable transcript was available for this video, and your active LLM "
-                    "provider does not support native YouTube video analysis. Switch to Google "
-                    "Gemini in Settings -> API Providers, or upload a transcript."
-                )
-                err.code = "llm_video_provider_required"
-                err.http_status = 422
+            def _raise_skip_error(
+                *,
+                skip_reason: str,
+                fallback_code: str,
+                fallback_message: str,
+                fallback_http_status: int = 422,
+                _vid_key: str = vid_key,
+                _base_pct: int = base_pct,
+                _tx_error: ExtractionError | None = tx_error,
+            ) -> None:
+                if _vid_key in tx_meta:
+                    tx_meta[_vid_key]["routed_to"] = "failed"
+                    tx_meta[_vid_key]["skip_reason"] = skip_reason
+                else:
+                    tx_meta[_vid_key] = {
+                        "code": fallback_code,
+                        "routed_to": "failed",
+                        "skip_reason": skip_reason,
+                        "user_message": fallback_message,
+                    }
+                _persist_state("fetching_transcript", _base_pct, fallback_message)
+                if _tx_error is not None:
+                    err = LLMError(
+                        format_user_facing_extraction_error(_tx_error.status, _tx_error.code)
+                    )
+                    err.code = _tx_error.code
+                    err.http_status = fallback_http_status
+                    raise err
+                err = LLMError(fallback_message)
+                err.code = fallback_code
+                err.http_status = fallback_http_status
                 raise err
+
+            confirmed_video_dead = tx_error is not None and (
+                tx_error.code == "invalid_video_id"
+                or (tx_error.code == "video_unavailable" and tx_error.permanent)
+            )
+            if confirmed_video_dead:
+                assert tx_error is not None
+                _raise_skip_error(
+                    skip_reason="video_unavailable",
+                    fallback_code=tx_error.code,
+                    fallback_message=format_user_facing_extraction_error(
+                        tx_error.status, tx_error.code
+                    ),
+                    fallback_http_status=404 if tx_error.code == "video_unavailable" else 422,
+                )
+            if not settings.enable_gemini_video_fallback:
+                _raise_skip_error(
+                    skip_reason="gemini_fallback_disabled",
+                    fallback_code="llm_video_fallback_disabled",
+                    fallback_message=(
+                        "Gemini direct-video fallback is disabled. "
+                        "Upload an SRT/VTT/TXT transcript or paste transcript text to continue."
+                    ),
+                )
+            if not _llm_supports_video(llm):
+                _raise_skip_error(
+                    skip_reason="provider_no_video",
+                    fallback_code="llm_video_provider_required",
+                    fallback_message=(
+                        "Your active LLM provider does not support native YouTube video analysis. "
+                        "Switch to Google Gemini in Settings -> API Providers, or upload a "
+                        "transcript."
+                    ),
+                )
+            region_blocked_fn = getattr(coord, "is_gemini_video_region_blocked", None)
+            if callable(region_blocked_fn) and await region_blocked_fn():
+                logger.info(
+                    "Job %s skipping Gemini video fallback for %s: region cooldown active.",
+                    job_id,
+                    v_input.video_id,
+                )
+                _raise_skip_error(
+                    skip_reason="gemini_region_blocked",
+                    fallback_code="llm_video_region_unsupported",
+                    fallback_message=(
+                        "Gemini video analysis is temporarily unavailable in this server region. "
+                        "Upload an SRT/VTT/TXT transcript or paste transcript text to continue."
+                    ),
+                )
+
+            if vid_key in tx_meta:
+                tx_meta[vid_key]["routed_to"] = "gemini_video"
 
             def _on_progress(
                 stage_name: str,
@@ -981,8 +1170,12 @@ async def run_gemini_video_course(
                 v_input.duration_seconds,
                 v_input.start_time_seconds,
             )
-            if v_input.duration_seconds <= 0:
-                v_input = VideoAnalysisInput(
+            runner = VideoAnalysisRunner(llm, on_stage_progress=_on_progress)
+            saved_cp = video_checkpoints.get(vid_key)
+            runner_input = (
+                v_input
+                if v_input.duration_seconds > 0
+                else VideoAnalysisInput(
                     video_id=v_input.video_id,
                     video_url=v_input.video_url,
                     title=v_input.title,
@@ -991,10 +1184,12 @@ async def run_gemini_video_course(
                     chapters=v_input.chapters,
                     start_time_seconds=v_input.start_time_seconds,
                 )
-            runner = VideoAnalysisRunner(llm, on_stage_progress=_on_progress)
-            saved_cp = video_checkpoints.get(vid_key)
+            )
             try:
-                if v_input.duration_seconds > GEMINI_MAX_VIDEO_OFFSET_SECONDS:
+                if (
+                    v_input.duration_seconds > 0
+                    and v_input.duration_seconds > GEMINI_MAX_VIDEO_OFFSET_SECONDS
+                ):
                     offset_err = LLMError(
                         f"Video duration ({v_input.duration_seconds}s) exceeds Gemini YouTube "
                         f"URL offset limit of 16:39:59 ({GEMINI_MAX_VIDEO_OFFSET_SECONDS}s)."
@@ -1002,53 +1197,199 @@ async def run_gemini_video_course(
                     offset_err.code = "llm_video_offset_exceeded"
                     offset_err.http_status = 422
                     raise offset_err
-                res = await runner.run(v_input, checkpoint=saved_cp)
+                res = await runner.run(runner_input, checkpoint=saved_cp)
             except LLMError as exc:
-                if exc.code not in FALLBACK_ELIGIBLE_CODES:
-                    raise
-                logger.warning(
-                    "Job %s video %s Gemini analysis failed (%s); attempting content fallbacks.",
-                    job_id,
-                    v_input.video_id,
-                    exc.code,
-                )
-                _persist_state(
-                    "fetching_transcript",
-                    base_pct,
-                    f"Gemini video analysis unavailable ({exc.code}); checking content fallback...",
-                )
-                try:
-                    fb_tx, fb_mode = await attempt_video_content_fallback(
-                        video_id=v_input.video_id,
-                        video_url=v_input.video_url,
-                        primary_error_code=exc.code,
-                        primary_error_message=exc.message,
-                        start_time_seconds=v_input.start_time_seconds,
-                        unofficial_enabled=settings.enable_unofficial_transcripts,
-                        transcript_provider=transcript_provider,
-                        audio_transcriber=audio_transcriber,
-                        gemini_api_key=user_gemini_api_key,
-                        gemini_model=getattr(llm, "model_name", settings.gemini_model),
-                        skip_transcript_tier=tx_already_attempted,
+                if exc.code == "llm_video_region_unsupported":
+                    trip_region_fn = getattr(coord, "trip_gemini_video_region_cooldown", None)
+                    if callable(trip_region_fn):
+                        ttl = await trip_region_fn(settings.gemini_video_region_cooldown_seconds)
+                        logger.warning(
+                            "Tripped Gemini video region cooldown for %ds after %s on video %s.",
+                            ttl,
+                            exc.code,
+                            v_input.video_id,
+                        )
+                if deferred_partial_tx is not None and exc.code in (
+                    FALLBACK_ELIGIBLE_CODES
+                    | frozenset(
+                        {
+                            "llm_daily_quota_exceeded",
+                            "llm_token_quota_exceeded",
+                            "llm_rate_limited",
+                            "llm_quota_exceeded",
+                            "llm_high_demand",
+                            "llm_timeout",
+                            "llm_auth_failed",
+                        }
                     )
-                except TranscriptError as fb_exc:
-                    combined = LLMProviderError(fb_exc.message)
-                    combined.code = exc.code
-                    combined.http_status = exc.http_status
-                    raise combined from fb_exc
+                ):
+                    activate_fn = getattr(
+                        llm, "activate_backup_for_transcript_fallback", None
+                    )
+                    switched_to_backup = False
+                    if callable(activate_fn):
+                        switched_to_backup = bool(activate_fn(exc.code))
+                        if not switched_to_backup and exc.code == "llm_high_demand":
+                            primary_slug = str(getattr(llm, "provider_slug", None) or "primary")
+                            err = LLMProviderError(
+                                f"{exc.message} Progress has been saved. Automatic fallback is "
+                                f"disabled or no backup provider is configured; enable a backup "
+                                f"provider in Settings -> API Providers to resume with the "
+                                f"available transcript, or retry when {primary_slug.capitalize()} "
+                                f"recovers."
+                            )
+                            err.code = exc.code
+                            err.http_status = exc.http_status
+                            raise err from exc
 
-                _persist_fallback_transcript(
-                    factory, user_id=user_id, video_id=vid, transcript=fb_tx
-                )
-                res = await _run_transcript_pipeline(
-                    llm=llm,
-                    v_input=v_input,
-                    transcript=fb_tx,
-                    analysis_mode=fb_mode,
-                    persist_state=_persist_state,
-                    base_pct=base_pct,
-                    span_pct=span_pct,
-                )
+                    logger.warning(
+                        "Job %s video %s Gemini video failed (%s); falling back to deferred "
+                        "partial transcript (switched_to_backup=%s).",
+                        job_id,
+                        v_input.video_id,
+                        exc.code,
+                        switched_to_backup,
+                    )
+                    tx_meta[vid_key]["routed_to"] = "transcript_fallback"
+                    if switched_to_backup:
+                        backup_slug = str(getattr(llm, "backup_provider_slug", None) or "backup")
+                        state["used_fallback"] = True
+                        state["active_provider"] = backup_slug
+                        state["last_failure_reason"] = exc.code
+                        fallback_msg = (
+                            f"Primary video analysis unavailable ({exc.code}); "
+                            f"switching to {backup_slug.capitalize()} with extracted transcript..."
+                        )
+                    else:
+                        fallback_msg = (
+                            f"Gemini video unavailable ({exc.code}); resuming with extracted "
+                            "transcript..."
+                        )
+                    _persist_state(
+                        "fetching_transcript",
+                        base_pct,
+                        fallback_msg,
+                    )
+                    sliced_partial = deferred_partial_tx
+                    if v_input.start_time_seconds > 0 and deferred_partial_tx.has_timestamps:
+                        try:
+                            sliced_partial = slice_transcript_from_start(
+                                deferred_partial_tx, v_input.start_time_seconds
+                            )
+                        except TranscriptError:
+                            sliced_partial = deferred_partial_tx
+                    _persist_fallback_transcript(
+                        factory, user_id=user_id, video_id=vid, transcript=deferred_partial_tx
+                    )
+                    used_modes.add("transcript")
+                    res = await _run_transcript_pipeline(
+                        llm=llm,
+                        v_input=v_input,
+                        transcript=sliced_partial,
+                        analysis_mode="transcript_fallback",
+                        persist_state=_persist_state,
+                        base_pct=base_pct,
+                        span_pct=span_pct,
+                        saved_checkpoint=saved_tx_cp,
+                        on_checkpoint=_capture_tx_cp,
+                        course_id=str(course_id),
+                        job_id=str(job_id),
+                    )
+                else:
+                    if exc.code == "llm_high_demand":
+                        if vid_key in tx_meta:
+                            tx_meta[vid_key]["routed_to"] = "failed"
+                            _persist_state("fetching_transcript", base_pct, exc.message)
+                        primary_slug = str(getattr(llm, "provider_slug", None) or "primary")
+                        configured_backup = getattr(llm, "backup_provider_slug", None)
+                        fb_enabled = bool(getattr(llm, "fallback_enabled", False))
+                        if fb_enabled and configured_backup:
+                            detail = (
+                                f"{exc.message} No transcript was available for this video, "
+                                f"and backup provider '{configured_backup}' cannot analyze YouTube "
+                                "video URLs directly without a transcript. Progress has been "
+                                "saved. Upload a transcript (SRT, VTT, or plain text) or retry "
+                                f"when {primary_slug.capitalize()} is available."
+                            )
+                        else:
+                            detail = (
+                                f"{exc.message} No transcript was available for this video, "
+                                "and automatic backup fallback is not enabled or configured. "
+                                "Progress has been saved. Configure a backup AI provider in "
+                                "Settings -> API Providers (with a transcript) or retry when "
+                                f"{primary_slug.capitalize()} is available."
+                            )
+                        err = LLMProviderError(detail)
+                        err.code = exc.code
+                        err.http_status = exc.http_status
+                        raise err from exc
+                    if exc.code not in FALLBACK_ELIGIBLE_CODES:
+                        if vid_key in tx_meta:
+                            tx_meta[vid_key]["routed_to"] = "failed"
+                            _persist_state("fetching_transcript", base_pct, exc.message)
+                        raise
+                    logger.warning(
+                        "Job %s video %s Gemini analysis failed (%s); "
+                        "attempting content fallbacks.",
+                        job_id,
+                        v_input.video_id,
+                        exc.code,
+                    )
+                    _persist_state(
+                        "fetching_transcript",
+                        base_pct,
+                        f"Gemini video analysis unavailable ({exc.code}); "
+                        "checking content fallback...",
+                    )
+                    try:
+                        fb_tx, fb_mode = await attempt_video_content_fallback(
+                            video_id=v_input.video_id,
+                            video_url=v_input.video_url,
+                            primary_error_code=exc.code,
+                            primary_error_message=exc.message,
+                            start_time_seconds=v_input.start_time_seconds,
+                            unofficial_enabled=settings.enable_unofficial_transcripts,
+                            transcript_provider=transcript_provider,
+                            audio_transcriber=audio_transcriber,
+                            gemini_api_key=user_gemini_api_key,
+                            gemini_model=getattr(llm, "model_name", settings.gemini_model),
+                            skip_transcript_tier=tx_already_attempted,
+                            prior_extraction_error=tx_error,
+                        )
+                    except TranscriptError as fb_exc:
+                        if vid_key in tx_meta:
+                            tx_meta[vid_key]["routed_to"] = "failed"
+                            tx_meta[vid_key]["gemini_error_code"] = exc.code
+                        final_code = tx_error.code if tx_error is not None else exc.code
+                        final_msg = (
+                            format_user_facing_extraction_error(tx_error.status, tx_error.code)
+                            if tx_error is not None
+                            else fb_exc.message
+                        )
+                        _persist_state("fetching_transcript", base_pct, final_msg)
+                        combined = LLMProviderError(final_msg)
+                        combined.code = final_code
+                        combined.http_status = exc.http_status
+                        raise combined from fb_exc
+
+                    if vid_key in tx_meta:
+                        tx_meta[vid_key]["routed_to"] = fb_mode
+                    _persist_fallback_transcript(
+                        factory, user_id=user_id, video_id=vid, transcript=fb_tx
+                    )
+                    res = await _run_transcript_pipeline(
+                        llm=llm,
+                        v_input=v_input,
+                        transcript=fb_tx,
+                        analysis_mode=fb_mode,
+                        persist_state=_persist_state,
+                        base_pct=base_pct,
+                        span_pct=span_pct,
+                        saved_checkpoint=saved_tx_cp,
+                        on_checkpoint=_capture_tx_cp,
+                        course_id=str(course_id),
+                        job_id=str(job_id),
+                    )
 
         results_json[vid_key] = res.model_dump(mode="json")
         if vid_key not in completed_ids:
@@ -1066,7 +1407,7 @@ async def run_gemini_video_course(
     with factory() as fin_db:
         fin_job = fin_db.scalar(select(ProcessingJob).where(ProcessingJob.id == job_id))
         if fin_job is not None:
-            fin_job.checkpoint_data = dict(state)
+            fin_job.checkpoint_data = _merge_provider_metadata(state, fin_job.checkpoint_data)
             fin_db.commit()
 
     # Refresh course duration sum when playlist items started at 0.

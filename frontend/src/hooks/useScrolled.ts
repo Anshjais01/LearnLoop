@@ -9,11 +9,15 @@ export function useScrolled(threshold = 8): boolean {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const handleScroll = () => {
-      setScrolled(window.scrollY > threshold);
+      const next = window.scrollY > threshold;
+      setScrolled((prev) => (prev === next ? prev : next));
     };
-    handleScroll();
+    const rafId = window.requestAnimationFrame(handleScroll);
     window.addEventListener('scroll', handleScroll, { passive: true });
-    return () => window.removeEventListener('scroll', handleScroll);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('scroll', handleScroll);
+    };
   }, [threshold]);
 
   return scrolled;

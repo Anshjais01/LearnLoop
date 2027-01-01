@@ -42,6 +42,9 @@ export function PreviewCard({
           <img
             src={preview.thumbnail_url}
             alt=""
+            width={320}
+            height={180}
+            decoding="async"
             className="w-full max-w-full sm:w-48 md:w-56 aspect-video rounded-sm object-cover border border-border shrink-0"
           />
         )}

@@ -17,8 +17,9 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
 from app.core.db import get_engine, get_sessionmaker
+from app.core.valkey import ValkeyCoordinator
 from app.models.course import Transcript, Video
-from app.models.enums import CourseStatus, JobStage, JobStatus
+from app.models.enums import CourseStatus, JobStage, JobStatus, TranscriptSource
 from app.models.schedule import ProcessingJob
 from app.providers.youtube import YouTubeProvider
 from app.repositories.course import (
@@ -72,6 +73,50 @@ class WorkerConfig:
 LLMFactory = Callable[[], LLMProvider]
 
 
+def _record_provider_switch(
+    factory: sessionmaker[Session],
+    job_id: UUID,
+    from_provider: str,
+    to_provider: str,
+    reason: str,
+) -> None:
+    """Persist a sanitized provider-switch event and human-readable status message."""
+    with factory() as sw_db:
+        sw_job = sw_db.scalar(select(ProcessingJob).where(ProcessingJob.id == job_id))
+        if sw_job is None:
+            return
+        cp = dict(sw_job.checkpoint_data or {})
+        raw_events = cp.get("provider_events")
+        events: list[object] = list(raw_events) if isinstance(raw_events, list) else []
+        topic_idx = cp.get("current_topic_index", 0)
+        lesson_idx = cp.get("current_lesson_index", 0)
+        resume_note = (
+            f"Topic {int(topic_idx) + 1}, Lesson {int(lesson_idx) + 1}"
+            if isinstance(topic_idx, (int, float)) and isinstance(lesson_idx, (int, float))
+            else "last checkpoint"
+        )
+        msg = (
+            f"{from_provider.capitalize()} unavailable ({reason}). "
+            f"Switching to {to_provider.capitalize()} — resuming from {resume_note}."
+        )
+        events.append(
+            {
+                "from_provider": from_provider,
+                "to_provider": to_provider,
+                "reason": reason,
+                "message": msg,
+                "at": datetime.now(UTC).isoformat(),
+            }
+        )
+        cp["provider_events"] = events[-20:]
+        cp["active_provider"] = to_provider
+        cp["used_fallback"] = True
+        cp["last_failure_reason"] = reason
+        sw_job.checkpoint_data = cp
+        sw_job.message = msg[:500]
+        sw_db.commit()
+
+
 def _resolve_user_byok_llm(
     factory: sessionmaker[Session],
     user_id: UUID,
@@ -79,12 +124,17 @@ def _resolve_user_byok_llm(
     operation: str,
 ) -> LLMProvider:
     """Load and decrypt the job owner's BYOK LLM credentials fresh at execution time."""
+
+    def _on_switch(from_p: str, to_p: str, reason: str) -> None:
+        _record_provider_switch(factory, job_id, from_p, to_p, reason)
+
     with factory() as byok_db:
         return BYOKService(byok_db).resolve_llm_provider(
             user_id,
             job_id=job_id,
             operation=operation,
             session_factory=factory,
+            on_provider_switch=_on_switch,
         )
 
 
@@ -167,9 +217,38 @@ async def run_job(
     session_factory: sessionmaker[Session] | None = None,
     llm_factory: LLMFactory | None = None,
     inter_video_delay_seconds: float = 0.0,
+    coordinator: ValkeyCoordinator | None = None,
 ) -> ProcessingJob | None:
     """Execute or resume a single processing job (transcript or native Gemini video mode)."""
     factory = session_factory or get_sessionmaker()
+    lock_coord = coordinator or _video_mode.get_shared_coordinator(get_settings().redis_url)
+    acquired, lock_token = await lock_coord.acquire_job_lock(str(job_id))
+    if not acquired:
+        logger.info("Skipping job %s: held by another worker lock.", job_id)
+        with factory() as lock_db:
+            return lock_db.scalar(select(ProcessingJob).where(ProcessingJob.id == job_id))
+
+    try:
+        return await _run_job_locked(
+            job_id,
+            factory=factory,
+            llm_factory=llm_factory,
+            inter_video_delay_seconds=inter_video_delay_seconds,
+            coordinator=lock_coord,
+        )
+    finally:
+        await lock_coord.release_job_lock(str(job_id), lock_token)
+
+
+async def _run_job_locked(
+    job_id: UUID,
+    *,
+    factory: sessionmaker[Session],
+    llm_factory: LLMFactory | None = None,
+    inter_video_delay_seconds: float = 0.0,
+    coordinator: ValkeyCoordinator | None = None,
+) -> ProcessingJob | None:
+    """Execute or resume a locked processing job."""
 
     with factory() as db:
         now = datetime.now(UTC)
@@ -243,6 +322,18 @@ async def run_job(
             else None
         )
         initial_cp: dict[str, object] = dict(job.checkpoint_data or {})
+        force_refresh = bool(initial_cp.get("transcript_force_refresh"))
+        if (
+            force_refresh
+            and transcript_row is not None
+            and transcript_row.source == TranscriptSource.UNOFFICIAL
+        ):
+            logger.info(
+                "Job %s has transcript_force_refresh=True and only UNOFFICIAL transcript; "
+                "routing into video_mode for fresh extraction.",
+                job_id,
+            )
+            transcript_row = None
         raw_target = initial_cp.get("daily_target_minutes")
         daily_target = (
             int(str(raw_target))
@@ -311,6 +402,23 @@ async def run_job(
 
     ordered_results: list[tuple[UUID, PipelineResult]]
     run_started = time.monotonic()
+    video_llm: LLMProvider | None = None
+    llm: LLMProvider | None = None
+
+    def _fallback_actually_ran() -> bool:
+        ref = video_llm if transcript_data is None else llm
+        if ref is None:
+            return False
+        return bool(
+            getattr(ref, "last_used_fallback", False)
+            or getattr(ref, "active_is_backup", False)
+        )
+
+    def _primary_slug() -> str | None:
+        ref = video_llm if transcript_data is None else llm
+        slug = getattr(ref, "provider_slug", None)
+        return str(slug) if slug else None
+
     if transcript_data is None:
         logger.info(
             "Starting Gemini video job %s (course=%s, videos=%d, start_time_seconds=%d)",
@@ -321,7 +429,7 @@ async def run_job(
         )
         try:
             transcript_extractor = _video_mode.build_default_transcript_extractor(
-                factory, get_settings()
+                factory, get_settings(), coordinator=coordinator
             )
             if llm_factory is not None:
                 video_llm = llm_factory()
@@ -353,6 +461,7 @@ async def run_job(
                 transcript_extractor=transcript_extractor,
                 youtube_client=yt_provider,
                 user_gemini_api_key=user_gemini_key,
+                coordinator=coordinator,
             )
         except TimeoutError as exc:
             logger.warning("Video processing job %s timed out: %s", job_id, exc)
@@ -364,12 +473,23 @@ async def run_job(
                 "llm_timeout",
                 "Video analysis timed out before completing. "
                 "Click Retry to resume from checkpoint.",
+                fallback_ran=_fallback_actually_ran(),
+                primary_provider=_primary_slug(),
             )
         except (LLMError, YouTubeError) as exc:
             logger.warning(
                 "Video processing job %s failed (%s): %s", job_id, exc.code, exc.message
             )
-            return _mark_job_failed(factory, job_id, user_id, course_id, exc.code, exc.message)
+            return _mark_job_failed(
+                factory,
+                job_id,
+                user_id,
+                course_id,
+                exc.code,
+                exc.message,
+                fallback_ran=_fallback_actually_ran(),
+                primary_provider=_primary_slug(),
+            )
         except Exception as exc:
             err_code = getattr(exc, "code", None)
             if isinstance(err_code, str) and err_code.startswith("byok_"):
@@ -393,15 +513,36 @@ async def run_job(
                 cp_job = cp_db.scalar(select(ProcessingJob).where(ProcessingJob.id == job_id))
                 if cp_job is None:
                     return
-                merged_cp = dict(cp_job.checkpoint_data or {})
-                merged_cp.update(cp.model_dump(mode="json"))
+                existing_cp = dict(cp_job.checkpoint_data or {})
+                cp_dump = cp.model_dump(mode="json")
+                existing_events = existing_cp.get("provider_events")
+                incoming_events = cp_dump.get("provider_events")
+                merged_cp = dict(existing_cp)
+                merged_cp.update(cp_dump)
+                # Preserve out-of-band provider switch events written by _record_provider_switch;
+                # PipelineCheckpoint.provider_events defaults to [] and would otherwise wipe them.
+                if isinstance(existing_events, list) and existing_events and (
+                    not isinstance(incoming_events, list)
+                    or len(existing_events) >= len(incoming_events)
+                ):
+                    merged_cp["provider_events"] = list(existing_events)
+                if existing_cp.get("used_fallback"):
+                    merged_cp["used_fallback"] = True
                 cp_job.checkpoint_data = merged_cp
                 cp_job.cache_key = cp.cache_key
                 stage_key = cp.current_stage
                 if stage_key in JobStage._value2member_map_:
                     cp_job.stage = JobStage(stage_key)
                 cp_job.progress_pct = _STAGE_PROGRESS.get(stage_key, cp_job.progress_pct)
-                cp_job.message = f"Completed stage: {stage_key.replace('_', ' ')}."
+                prov = cp.active_provider or "AI"
+                if stage_key in ("generating_notes", "generating_quizzes"):
+                    cp_job.message = (
+                        f"Generating with {prov}: {stage_key.replace('_', ' ')} "
+                        f"(Topic {cp.current_topic_index + 1}, "
+                        f"Lesson {cp.current_lesson_index + 1})."
+                    )
+                else:
+                    cp_job.message = f"Completed stage: {stage_key.replace('_', ' ')}."
                 cp_db.commit()
 
         try:
@@ -418,10 +559,21 @@ async def run_job(
                 video_duration_seconds=video_duration,
                 chapters=chapters or None,
                 checkpoint=saved_cp,
+                course_id=str(course_id),
+                job_id=str(job_id),
             )
             ordered_results = [(video_id, single_res)]
         except (LLMError, YouTubeError) as exc:
-            return _mark_job_failed(factory, job_id, user_id, course_id, exc.code, exc.message)
+            return _mark_job_failed(
+                factory,
+                job_id,
+                user_id,
+                course_id,
+                exc.code,
+                exc.message,
+                fallback_ran=_fallback_actually_ran(),
+                primary_provider=_primary_slug(),
+            )
         except Exception as exc:
             err_code = getattr(exc, "code", None)
             if isinstance(err_code, str) and err_code.startswith("byok_"):
@@ -500,12 +652,27 @@ def _mark_job_failed(
     course_id: UUID,
     code: str,
     detail: str,
+    *,
+    fallback_ran: bool | None = None,
+    primary_provider: str | None = None,
 ) -> ProcessingJob | None:
     with factory() as err_db:
         err_job = err_db.scalar(select(ProcessingJob).where(ProcessingJob.id == job_id))
         err_course = CourseRepository(err_db).get_by_id(user_id, course_id)
         if err_job is None:
             return None
+        if fallback_ran is False:
+            cp = dict(err_job.checkpoint_data or {})
+            cp["used_fallback"] = False
+            cp["last_failure_reason"] = code[:64]
+            if primary_provider:
+                cp["active_provider"] = primary_provider
+            err_job.checkpoint_data = cp
+        elif fallback_ran is True:
+            cp = dict(err_job.checkpoint_data or {})
+            cp["used_fallback"] = True
+            cp["last_failure_reason"] = code[:64]
+            err_job.checkpoint_data = cp
         err_job.status = JobStatus.FAILED
         err_job.stage = JobStage.FAILED
         err_job.error_code = code[:64]

@@ -75,6 +75,7 @@ class OpenAICompatibleBYOKProvider(BaseBYOKLLMProvider):
         http_client: httpx.AsyncClient | None = None,
         extra_headers: dict[str, str] | None = None,
         enforce_ssrf: bool = False,
+        max_output_tokens: int | None = None,
     ) -> None:
         cleaned_key = api_key.strip()
         if not cleaned_key:
@@ -94,6 +95,12 @@ class OpenAICompatibleBYOKProvider(BaseBYOKLLMProvider):
         self._http_client = http_client
         self._extra_headers = dict(extra_headers or {})
         self._enforce_ssrf = enforce_ssrf
+        self._max_output_tokens = max_output_tokens
+
+    def _clamp_max_tokens(self, max_tokens: int) -> int:
+        if self._max_output_tokens is not None and self._max_output_tokens > 0:
+            return min(max_tokens, self._max_output_tokens)
+        return max_tokens
 
     def _check_outbound_target(self) -> None:
         """Re-validate base URL (including DNS resolution) immediately before outbound requests."""
@@ -247,7 +254,7 @@ class OpenAICompatibleBYOKProvider(BaseBYOKLLMProvider):
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
-            "max_tokens": max_tokens,
+            "max_tokens": self._clamp_max_tokens(max_tokens),
             "temperature": temperature,
         }
         data = await self._post_chat(payload)
@@ -286,7 +293,7 @@ class OpenAICompatibleBYOKProvider(BaseBYOKLLMProvider):
                 {"role": "system", "content": full_system},
                 {"role": "user", "content": prompt},
             ],
-            "max_tokens": max_tokens,
+            "max_tokens": self._clamp_max_tokens(max_tokens),
             "temperature": temperature,
             "response_format": {"type": "json_object"},
         }
@@ -343,7 +350,7 @@ class OpenAICompatibleBYOKProvider(BaseBYOKLLMProvider):
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": messages,
-            "max_tokens": max_tokens,
+            "max_tokens": self._clamp_max_tokens(max_tokens),
             "temperature": temperature,
             "stream": True,
         }

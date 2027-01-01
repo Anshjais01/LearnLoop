@@ -10,6 +10,10 @@ import tempfile
 from pathlib import Path
 from typing import Protocol
 
+from app.services.transcripts.extraction.errors import (
+    ExtractionError,
+    format_user_facing_extraction_error,
+)
 from app.services.transcripts.provider import (
     ClearDisabledError,
     TranscriptData,
@@ -21,7 +25,13 @@ from app.services.transcripts.unofficial import UnofficialTranscriptProvider, is
 
 logger = logging.getLogger(__name__)
 
-FALLBACK_ELIGIBLE_CODES = frozenset({"llm_video_unsupported", "llm_video_offset_exceeded"})
+FALLBACK_ELIGIBLE_CODES = frozenset(
+    {
+        "llm_video_unsupported",
+        "llm_video_offset_exceeded",
+        "llm_video_region_unsupported",
+    }
+)
 
 
 class AudioTranscriber(Protocol):
@@ -178,6 +188,7 @@ async def attempt_video_content_fallback(
     gemini_api_key: str | None = None,
     gemini_model: str | None = None,
     skip_transcript_tier: bool = False,
+    prior_extraction_error: ExtractionError | None = None,
 ) -> tuple[TranscriptData, str]:
     """Try transcript extraction then audio transcription; never fabricate video content."""
     reasons: list[str] = [f"Gemini video ({primary_error_code}): {primary_error_message}"]
@@ -185,7 +196,17 @@ async def attempt_video_content_fallback(
     # Tier 2: YouTube transcript extraction (skipped if transcript-first already tried).
     if skip_transcript_tier:
         logger.info("Skipping fallback tier 2 (transcript) for %s; already attempted.", video_id)
-        reasons.append("Transcript fallback: already attempted in transcript-first stage.")
+        if prior_extraction_error is not None:
+            prior_msg = format_user_facing_extraction_error(
+                prior_extraction_error.status,
+                prior_extraction_error.code,
+            )
+            reasons.append(
+                f"Transcript extraction ({prior_extraction_error.code}/"
+                f"{prior_extraction_error.status.value}): {prior_msg}"
+            )
+        else:
+            reasons.append("Transcript fallback: already attempted in transcript-first stage.")
     else:
         tx_provider = transcript_provider or UnofficialTranscriptProvider(
             enabled=unofficial_enabled
@@ -230,11 +251,13 @@ async def attempt_video_content_fallback(
         logger.warning("Fallback tier 3 (audio) errored for %s: %s", video_id, exc)
         reasons.append(f"Audio fallback: {exc}")
 
-    summary = (
-        " | ".join(reasons)
-        + " | Next step: upload an SRT, VTT, or plain-text transcript for this video, "
+    next_step = (
+        "Next step: upload an SRT, VTT, or plain-text transcript for this video, "
         "or choose a shorter video under 16:39:59 (59999s)."
+        if primary_error_code == "llm_video_offset_exceeded"
+        else "Next step: upload an SRT, VTT, or plain-text transcript for this video."
     )
+    summary = " | ".join(reasons) + f" | {next_step}"
     err = TranscriptError(summary)
     err.code = primary_error_code
     raise err

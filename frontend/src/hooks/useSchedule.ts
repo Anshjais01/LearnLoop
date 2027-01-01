@@ -11,6 +11,7 @@ export function useCourseSchedule(courseId: string | undefined) {
     queryKey: SCHEDULE_KEYS.course(courseId ?? ''),
     queryFn: () => api.get<StudyScheduleDTO>(`/courses/${courseId}/schedule`),
     enabled: Boolean(courseId),
+    staleTime: 2 * 60_000,
     retry: false,
   });
 }

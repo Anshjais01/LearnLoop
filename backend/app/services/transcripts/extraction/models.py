@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Literal
 
 from app.services.transcripts.provider import (
@@ -12,6 +13,22 @@ from app.services.transcripts.provider import (
 )
 
 QualityClassification = Literal["valid", "incomplete", "invalid"]
+
+
+class TranscriptStatus(StrEnum):
+    """Canonical transcript extraction outcome status."""
+
+    TRANSCRIPT_AVAILABLE = "TRANSCRIPT_AVAILABLE"
+    CAPTIONS_DISABLED = "CAPTIONS_DISABLED"
+    CAPTIONS_UNAVAILABLE = "CAPTIONS_UNAVAILABLE"
+    VIDEO_UNAVAILABLE = "VIDEO_UNAVAILABLE"
+    GEO_RESTRICTED = "GEO_RESTRICTED"
+    BOT_CHECK = "BOT_CHECK"
+    IP_BLOCKED = "IP_BLOCKED"
+    PROVIDER_UNAVAILABLE = "PROVIDER_UNAVAILABLE"
+    RATE_LIMITED = "RATE_LIMITED"
+    NETWORK_ERROR = "NETWORK_ERROR"
+    UNSUPPORTED_VIDEO = "UNSUPPORTED_VIDEO"
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +94,7 @@ class ExtractedVideo:
     language: str
     transcript_available: bool
     quality: TranscriptQuality | None = None
+    status: TranscriptStatus = TranscriptStatus.TRANSCRIPT_AVAILABLE
 
     def to_transcript_data(self) -> TranscriptData:
         """Convert to the app's canonical TranscriptData type."""

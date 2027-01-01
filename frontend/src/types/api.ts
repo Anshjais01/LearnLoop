@@ -1,11 +1,41 @@
 export type ThemeMode = 'light' | 'dark' | 'system';
 
-export type CourseStatus = 'pending' | 'processing' | 'ready' | 'failed' | 'archived';
+export type CourseStatus =
+  | 'pending'
+  | 'processing'
+  | 'ready'
+  | 'needs_transcript'
+  | 'failed'
+  | 'archived';
+
+export type TranscriptStatus =
+  | 'TRANSCRIPT_AVAILABLE'
+  | 'CAPTIONS_DISABLED'
+  | 'CAPTIONS_UNAVAILABLE'
+  | 'VIDEO_UNAVAILABLE'
+  | 'GEO_RESTRICTED'
+  | 'BOT_CHECK'
+  | 'IP_BLOCKED'
+  | 'PROVIDER_UNAVAILABLE'
+  | 'RATE_LIMITED'
+  | 'NETWORK_ERROR'
+  | 'UNSUPPORTED_VIDEO';
+
+export interface TranscriptExtractionInfo {
+  code?: string;
+  status?: TranscriptStatus | string;
+  category?: string;
+  message?: string;
+  user_message?: string;
+  providers_tried?: string[];
+  routed_to?: string;
+}
 
 export type JobStage =
   | 'queued'
   | 'fetching_metadata'
   | 'fetching_transcript'
+  | 'analyzing_video'
   | 'segmenting'
   | 'outlining'
   | 'reconciling'
@@ -16,7 +46,7 @@ export type JobStage =
   | 'completed'
   | 'failed';
 
-export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled';
+export type JobStatus = 'queued' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
 export type SourceType = 'video' | 'playlist';
 
@@ -202,13 +232,18 @@ export interface ProcessingJob {
   user_id: string;
   status: JobStatus;
   stage: JobStage;
-  progress_percent: number;
+  progress_pct: number;
   message: string | null;
   error_code: string | null;
-  error_message: string | null;
+  error_detail: string | null;
   attempts: number;
+  checkpoint?:
+    | (Record<string, unknown> & {
+        transcript_extraction?: Record<string, TranscriptExtractionInfo>;
+      })
+    | null;
   started_at: string | null;
-  finished_at: string | null;
+  completed_at: string | null;
   created_at: string;
   updated_at: string;
 }

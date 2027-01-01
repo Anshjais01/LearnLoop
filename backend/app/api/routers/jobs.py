@@ -8,6 +8,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Query
@@ -41,7 +42,31 @@ _PUBLIC_CHECKPOINT_KEYS = (
     "playlist_completed_count",
     "completed_video_ids",
     "playlist_order",
+    "active_provider",
+    "provider_used",
+    "model_used",
+    "used_fallback",
+    "current_topic_index",
+    "current_lesson_index",
+    "completed_topics",
+    "completed_lessons",
+    "pending_units",
+    "provider_by_unit",
+    "provider_events",
+    "last_failure_reason",
+    "last_successful_checkpoint",
+    "transcript_extraction",
 )
+
+
+def sanitize_public_checkpoint(
+    checkpoint_data: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Return allowlisted public checkpoint fields safe for API responses."""
+    if not checkpoint_data:
+        return None
+    summary = {k: checkpoint_data[k] for k in _PUBLIC_CHECKPOINT_KEYS if k in checkpoint_data}
+    return summary or None
 
 
 def serialize_job_with_checkpoint(job: object) -> dict[str, object]:
@@ -50,9 +75,7 @@ def serialize_job_with_checkpoint(job: object) -> dict[str, object]:
 
     assert isinstance(job, ProcessingJob)
     data = ProcessingJobRead.model_validate(job).model_dump(mode="json")
-    cp = job.checkpoint_data or {}
-    summary = {k: cp[k] for k in _PUBLIC_CHECKPOINT_KEYS if k in cp}
-    data["checkpoint"] = summary or None
+    data["checkpoint"] = sanitize_public_checkpoint(job.checkpoint_data)
     return data
 
 
