@@ -35,8 +35,7 @@ export function useBYOKStatus(enabled = true) {
     queryKey: BYOK_KEYS.status,
     queryFn: () => api.get<BYOKSetupStatusDTO>('/byok/status'),
     enabled,
-    staleTime: 0,
-    refetchOnMount: 'always',
+    staleTime: 30_000,
   });
 }
 

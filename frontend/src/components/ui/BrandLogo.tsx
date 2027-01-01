@@ -20,15 +20,19 @@ export function LogoMark({
   ...props
 }: LogoMarkProps) {
   return (
-    <img
-      src="/kramet-logo.png"
-      alt={alt}
-      width={size}
-      height={size}
-      aria-hidden={alt === '' ? true : undefined}
-      className={cn('shrink-0 object-contain select-none', className)}
-      {...props}
-    />
+    <picture className="inline-flex shrink-0">
+      <source srcSet="/kramet-logo.webp" type="image/webp" />
+      <img
+        src="/kramet-logo.png"
+        alt={alt}
+        width={size}
+        height={size}
+        decoding="async"
+        aria-hidden={alt === '' ? true : undefined}
+        className={cn('shrink-0 object-contain select-none', className)}
+        {...props}
+      />
+    </picture>
   );
 }
 

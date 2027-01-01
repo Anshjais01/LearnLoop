@@ -77,6 +77,7 @@ export function useCurrentUser() {
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setAccessToken(null);
+      qc.clear();
       qc.setQueryData(AUTH_KEYS.me, null);
     });
     return () => setUnauthorizedHandler(null);
@@ -97,6 +98,7 @@ export function useLogin() {
       api.post<AuthTokenResponseDTO>('/auth/login', payload, { skipAuthRefresh: true }),
     onSuccess: (data) => {
       setAccessToken(data.access_token);
+      qc.clear();
       qc.setQueryData(AUTH_KEYS.me, data.user);
       if (data.user.preferences?.theme && data.user.preferences.theme !== useUiStore.getState().theme) {
         useUiStore.getState().setTheme(data.user.preferences.theme);
@@ -116,6 +118,7 @@ export function useSignup() {
     }) => api.post<AuthTokenResponseDTO>('/auth/signup', payload, { skipAuthRefresh: true }),
     onSuccess: (data) => {
       setAccessToken(data.access_token);
+      qc.clear();
       qc.setQueryData(AUTH_KEYS.me, data.user);
       const localTheme = useUiStore.getState().theme;
       if (localTheme && localTheme !== data.user.preferences?.theme) {

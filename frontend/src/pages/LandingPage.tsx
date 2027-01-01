@@ -1,3 +1,4 @@
+import { startTransition, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { BrandLogo, Button, ThemeToggle } from '@/components/ui';
 import { useScrolled } from '@/hooks/useScrolled';
@@ -11,6 +12,13 @@ import { PreviewStrip } from '@/features/landing/PreviewStrip';
 
 export function LandingPage() {
   const scrolled = useScrolled(8);
+  const [showBelowFold, setShowBelowFold] = useState(false);
+
+  useEffect(() => {
+    startTransition(() => {
+      setShowBelowFold(true);
+    });
+  }, []);
 
   return (
     <div className="min-h-[100dvh] bg-bg text-text flex flex-col overflow-x-clip">
@@ -71,13 +79,17 @@ export function LandingPage() {
 
       <main className="flex-1">
         <HeroSection />
-        <PreviewStrip />
-        <FeaturesList />
-        <HowItWorks />
-        <BoundaryExplainer />
+                {showBelowFold && (
+          <>
+            <PreviewStrip />
+            <FeaturesList />
+            <HowItWorks />
+            <BoundaryExplainer />
+          </>
+        )}
       </main>
 
-      <LandingFooter />
+      {showBelowFold && <LandingFooter />}
     </div>
   );
 }

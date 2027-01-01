@@ -6,7 +6,6 @@ import { ToastViewport } from '@/components/ui';
 import { queryClient } from '@/lib/queryClient';
 import { applyThemeToDocument, useUiStore } from '@/stores/uiStore';
 import { App } from './App';
-import '@/styles/tokens.css';
 import '@/styles/index.css';
 
 // Sync persisted theme preference immediately and react to OS changes in system mode.

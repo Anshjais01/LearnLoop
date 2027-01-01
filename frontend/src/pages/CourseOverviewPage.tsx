@@ -1,13 +1,18 @@
-import { useMemo, useState } from 'react';
+import { lazy, Suspense, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, CheckCircle2, Play, Trash2 } from 'lucide-react';
 import { AppShell } from '@/components/layout';
-import { Button, Card, Chip, Dialog, ProgressBar, Skeleton, Tabs, type ChipTone } from '@/components/ui';
+import { Button, Card, Chip, Dialog, PanelFallback, ProgressBar, Skeleton, Tabs, type ChipTone } from '@/components/ui';
 import { classifyJobError } from '@/features/course-new/jobErrors';
 import { JobProgressStepper } from '@/features/course-new/JobProgressStepper';
 import { TranscriptPanel } from '@/features/course-new/TranscriptPanel';
-import { TopicEditor } from '@/features/course-editor/TopicEditor';
-import { SchedulePlanner } from '@/features/schedule/SchedulePlanner';
+
+const TopicEditor = lazy(() =>
+  import('@/features/course-editor/TopicEditor').then((m) => ({ default: m.TopicEditor })),
+);
+const SchedulePlanner = lazy(() =>
+  import('@/features/schedule/SchedulePlanner').then((m) => ({ default: m.SchedulePlanner })),
+);
 import {
   extractApiErrorMessage,
   useCourseDetail,
@@ -320,15 +325,21 @@ export function CourseOverviewPage() {
           )
         )}
 
-        {tab === 'editor' && <TopicEditor courseId={course.id} topics={topics} />}
+        {tab === 'editor' && (
+          <Suspense fallback={<PanelFallback />}>
+            <TopicEditor courseId={course.id} topics={topics} />
+          </Suspense>
+        )}
 
         {tab === 'schedule' && (
-          <SchedulePlanner
-            courseId={course.id}
-            schedule={schedule}
-            defaultTargetMinutes={course.daily_target_minutes}
-            hasTopics={topics.length > 0}
-          />
+          <Suspense fallback={<PanelFallback />}>
+            <SchedulePlanner
+              courseId={course.id}
+              schedule={schedule}
+              defaultTargetMinutes={course.daily_target_minutes}
+              hasTopics={topics.length > 0}
+            />
+          </Suspense>
         )}
       </div>
 

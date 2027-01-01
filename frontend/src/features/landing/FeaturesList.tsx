@@ -148,7 +148,7 @@ const FEATURES: FeatureEntry[] = [
 
 export function FeaturesList() {
   return (
-    <section id="features" className="scroll-mt-[72px] border-b border-border bg-bg-subtle py-[clamp(3rem,6vw,5rem)]">
+    <section id="features" className="kl-cv-auto scroll-mt-[72px] border-b border-border bg-bg-subtle py-[clamp(3rem,6vw,5rem)]">
       <div className="mx-auto w-full max-w-[1440px] 2xl:max-w-[1600px] px-4 sm:px-6 lg:px-8 xl:px-12">
         <div className="max-w-[65ch] mb-8 sm:mb-12 lg:mb-16">
           <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-ink-muted mb-2.5">What Kramet Learn builds for you</p>

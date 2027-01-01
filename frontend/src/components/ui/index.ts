@@ -20,6 +20,7 @@ export { MarkdownContent } from './MarkdownContent';
 export type { MarkdownContentProps } from './MarkdownContent';
 export { Skeleton, SkeletonText } from './Skeleton';
 export type { SkeletonProps } from './Skeleton';
+export { PageFallback, PanelFallback } from './RouteFallback';
 export { ToastViewport } from './ToastViewport';
 export { ThemeToggle } from './ThemeToggle';
 export type { ThemeToggleProps } from './ThemeToggle';

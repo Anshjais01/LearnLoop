@@ -160,6 +160,7 @@ export function useStreaks(heatmapDays = 90) {
       api.get<StreakSummaryResponseDTO>('/streaks/summary', {
         query: { heatmap_days: heatmapDays },
       }),
+    staleTime: 2 * 60_000,
   });
 }
 
@@ -167,6 +168,7 @@ export function useAnalytics(days = 30) {
   return useQuery({
     queryKey: LEARN_KEYS.analytics(days),
     queryFn: () => api.get<AnalyticsResponseDTO>('/analytics', { query: { days } }),
+    staleTime: 2 * 60_000,
   });
 }
 

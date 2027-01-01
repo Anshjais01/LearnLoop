@@ -9,7 +9,7 @@ import {
 
 export function BoundaryExplainer() {
   return (
-    <section className="border-b border-border bg-bg-subtle py-[clamp(3rem,6vw,5rem)]">
+    <section className="kl-cv-auto border-b border-border bg-bg-subtle py-[clamp(3rem,6vw,5rem)]">
       <div className="mx-auto w-full max-w-[1440px] 2xl:max-w-[1600px] px-4 sm:px-6 lg:px-8 xl:px-12 flex flex-col gap-8 sm:gap-10">
         <div className="max-w-[65ch]">
           <div className="flex flex-wrap items-center gap-2 mb-2.5">

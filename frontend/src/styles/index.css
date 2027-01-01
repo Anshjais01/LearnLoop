@@ -1,3 +1,4 @@
+@import './fonts.css';
 @import './tokens.css';
 
 @tailwind base;
@@ -15,7 +16,6 @@
     overflow-x: clip;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    text-rendering: optimizeLegibility;
   }
 
   body {
@@ -38,7 +38,6 @@
   h4 {
     font-family: 'Newsreader', Georgia, Cambria, 'Times New Roman', serif;
     line-height: 1.15;
-    text-wrap: balance;
     letter-spacing: -0.015em;
     color: var(--color-text);
   }
@@ -46,6 +45,7 @@
   h1 {
     font-weight: 500;
     line-height: 1.08;
+    text-wrap: balance;
   }
 
   h2 {
@@ -112,6 +112,11 @@ html.kl-theme-transitioning *::after {
 @layer utilities {
   .tabular-nums {
     font-variant-numeric: tabular-nums;
+  }
+
+  .kl-cv-auto {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 600px;
   }
 
   .scrollbar-none {

@@ -127,7 +127,7 @@ export function DashboardPage() {
                 </Card>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-                  {activeCourses.map((course) => {
+                  {activeCourses.map((course, idx) => {
                     const meta = STATUS_META[course.status] ?? {
                       label: course.status.replace(/_/g, ' '),
                       tone: 'neutral' as ChipTone,
@@ -149,8 +149,11 @@ export function DashboardPage() {
                               <img
                                 src={course.thumbnail_url}
                                 alt=""
-                                loading="lazy"
+                                width={480}
+                                height={270}
+                                loading={idx < 2 ? 'eager' : 'lazy'}
                                 decoding="async"
+                                fetchPriority={idx === 0 ? 'high' : undefined}
                                 className="h-full w-full max-w-full object-cover"
                               />
                             </div>

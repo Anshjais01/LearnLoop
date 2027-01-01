@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '@/lib/cn';
 import type { StreakDayCell } from '@/types';
@@ -43,7 +43,7 @@ interface TooltipState {
  * Only newly recorded study days animate (fade + scale 0.9 -> 1 over 240ms);
  * the full grid never replays.
  */
-export function StreakHeatmap({ cells, cellSize = 12, className }: StreakHeatmapProps) {
+export const StreakHeatmap = memo(function StreakHeatmap({ cells, cellSize = 12, className }: StreakHeatmapProps) {
   const tooltipId = useId();
   const [tooltip, setTooltip] = useState<TooltipState | null>(null);
   const [newlyRecorded, setNewlyRecorded] = useState<Set<string>>(() => new Set());
@@ -278,4 +278,4 @@ export function StreakHeatmap({ cells, cellSize = 12, className }: StreakHeatmap
         )}
     </div>
   );
-}
+});

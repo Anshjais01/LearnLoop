@@ -56,8 +56,10 @@ export function applyThemeToDocument(theme: ThemeMode, animate = false): void {
     }, 260);
   }
 
-  root.classList.toggle('light', isLight);
-  root.classList.toggle('dark', !isLight);
+  if (root.classList.contains('light') !== isLight || root.classList.contains('dark') !== !isLight) {
+    root.classList.toggle('light', isLight);
+    root.classList.toggle('dark', !isLight);
+  }
 }
 
 let toastSeq = 0;

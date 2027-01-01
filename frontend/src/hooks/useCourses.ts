@@ -22,6 +22,7 @@ export function useCourses() {
   return useQuery({
     queryKey: COURSE_KEYS.all,
     queryFn: () => api.get<CourseDTO[]>('/courses'),
+    staleTime: 2 * 60_000,
   });
 }
 
@@ -30,6 +31,7 @@ export function useCourseDetail(courseId: string | undefined) {
     queryKey: COURSE_KEYS.detail(courseId ?? ''),
     queryFn: () => api.get<CourseDetailDTO>(`/courses/${courseId}`),
     enabled: Boolean(courseId),
+    staleTime: 2 * 60_000,
   });
 }
 
